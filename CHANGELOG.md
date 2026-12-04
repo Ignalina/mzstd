@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Level 3 and 4 are faster where one context writes many small frames.**
+  After a match, the `dfast` search hints the processor at the next
+  position's two candidates. A reused context keeps its tables, so a
+  candidate may be an index an earlier frame left behind, and the hint
+  then went to an address about 4 GiB past the input, which costs a walk
+  of the page tables each time. Hints now go to candidates inside the
+  input only, and not at all while the history is at most 128 KiB. Matches
+  of 9 to 16 bytes are also counted inline. Frames are unchanged. With one
+  frame per column buffer (Arrow IPC, a spill file), as on the buffers of
+  DataFusion's spill benchmark, level 3 takes 5-9% less time
+  (i9-13900K, AVX2); whole text and CSV files take 0.5-1.2% more, for the
+  test before a hint. `benches/compress.rs` gains the `frames/columns`
+  group and `zstd_ffi::corpus::columns`.
+
 ## [v0.2.18](https://github.com/M-Compressors/mzstd/releases/tag/v0.2.18) - 2026-12-17
 
 - Update the optional `hotpath` profiling dependency to 0.34.0.
