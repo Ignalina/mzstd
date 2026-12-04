@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Decoding is faster where matches are short and close**, as in columns
+  of integers and other fixed-width records. A match with an offset below
+  16 used to start with a 16-byte load of bytes the sequence before it had
+  just stored, which waits for those stores. Its first 16 bytes are now
+  copied in the reference's 8-byte steps (`ZSTD_overlapCopy8`), and only a
+  longer match goes on with the rotating period vector. Output is
+  unchanged. Decoding takes 2-7% fewer cycles on column buffers and
+  2-5% fewer on text and CSV (Threadripper PRO 3975WX, AVX2).
+  `benches/decompress.rs` gains the `decompress-frames/columns` group.
 - **Level 3 and 4 are faster where one context writes many small frames.**
   After a match, the `dfast` search hints the processor at the next
   position's two candidates. A reused context keeps its tables, so a

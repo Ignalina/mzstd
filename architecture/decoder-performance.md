@@ -438,9 +438,21 @@ flowchart TD
 | literals | one 16-byte chunk, then 32-byte chunks |
 | match, offset >= 32 | 32-byte chunks; the first is copied from the output split at the literals' end, whose history's last `offset` bytes provably hold it, so it needs no bounds check |
 | match, 16 <= offset < 32 | 16-byte chunks |
-| match, offset < 16, `Shuffle` | `PERIOD[offset]` spreads the period over a `u8x16`; `ROTATE[offset]` turns each chunk's vector into the next's |
+| match, offset < 16, `Shuffle` | the first 16 bytes as `Scalar` (offset spreading, then one 8-byte chunk); a longer match loads those 16 bytes as a `u8x16` and `ROTATE[offset]` turns each chunk's vector into the next's |
 | match, offset < 16, `Scalar` | the reference's offset spreading (`dec32table`/`dec64table`), then 8-byte chunks |
 | end of buffer | `execute_exactly`: exact literal copy, `exact_match` doubling copies |
+
+The source of a short-offset match was usually written by the sequence
+just before it. An 8-byte load can take those bytes from one pending
+store; a 16-byte load of the same place spans two stores and waits until
+both have left the store buffer. Most such matches end within 16 bytes,
+so `Shuffle` starts with the 8-byte steps and uses its vector only for
+the rest of a long match, where one such wait is spread over many chunks.
+Against a 16-byte load at the start of every such match this takes 2-7%
+fewer cycles on column buffers (integers, decimals, offsets) and 2-5%
+fewer on text and CSV, with 2-4% fewer instructions (Threadripper PRO
+3975WX, AVX2, 2026-12-04; `decompress-frames/columns` in
+`benches/decompress.rs`).
 
 Fast copies write up to `WILDCOPY_OVERLENGTH` (32) bytes past a sequence
 and read as far past its source; the executor uses them only when the

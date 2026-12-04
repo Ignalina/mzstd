@@ -9,10 +9,18 @@
 //! the output buffer.
 //!
 //! A match whose offset is shorter than 16 bytes overlaps its own output.
-//! With a byte shuffle ([`MatchCopy::Shuffle`]) the period is spread over a
-//! 16-byte vector once and the vector is rotated for each further chunk;
-//! without one ([`MatchCopy::Scalar`]) the reference's offset-spreading
-//! eight-byte copies are used.
+//! Its first eight bytes are always copied the reference's way: the offset
+//! is spread to at least eight ([`spread_head`]), and eight-byte chunks
+//! follow. Without a byte shuffle ([`MatchCopy::Scalar`]) the whole match is
+//! copied in such chunks. With one ([`MatchCopy::Shuffle`]) only the first
+//! sixteen bytes are; a longer match then takes the sixteen bytes it has
+//! just written as its period vector and rotates that vector for each
+//! further chunk.
+//!
+//! Most short-offset matches end within sixteen bytes, and their source was
+//! written by the sequence just before. An eight-byte load can take its
+//! bytes straight from that store; a sixteen-byte load of the same place
+//! spans two stores and has to wait until both have left the store buffer.
 
 use fearless_simd::{Simd, SimdBase, u8x16};
 
@@ -38,28 +46,13 @@ pub(crate) const fn idx(index: usize) -> usize {
 pub(crate) enum MatchCopy {
     /// Eight-byte copies after spreading the offset, as the reference does.
     Scalar,
-    /// A native byte shuffle builds and rotates a 16-byte period vector.
+    /// As [`Self::Scalar`] for the first sixteen bytes; a native byte
+    /// shuffle then rotates them as a period vector for the rest.
     Shuffle,
 }
 
-/// `PERIOD[offset][i] = i % offset`: spreads the first `offset` bytes of a
-/// vector over all sixteen lanes.
-const PERIOD: [[u8; 16]; 16] = {
-    let mut table = [[0u8; 16]; 16];
-    let mut offset = 1;
-    while offset < 16 {
-        let mut lane = 0;
-        while lane < 16 {
-            table[offset][lane] = (lane % offset) as u8;
-            lane += 1;
-        }
-        offset += 1;
-    }
-    table
-};
-
-/// `ROTATE[offset][i] = (i + 16 % offset) % offset`: turns the period
-/// vector of one chunk into the next chunk's.
+/// `ROTATE[offset][i] = (i + 16 % offset) % offset`: turns sixteen bytes
+/// of a pattern with period `offset` into the sixteen that follow them.
 const ROTATE: [[u8; 16]; 16] = {
     let mut table = [[0u8; 16]; 16];
     let mut offset = 1;
@@ -154,28 +147,58 @@ pub(crate) fn wildcopy_match<S: Simd>(
     }
 }
 
-/// Copies an overlapping match with `offset < 16` by spreading its period
-/// over a vector and rotating it for each 16-byte chunk.
+/// Copies the first eight bytes of an overlapping match with `offset < 16`
+/// the reference's way (`ZSTD_overlapCopy8`) and returns where the source
+/// of the next eight bytes starts: from there on source and destination are
+/// at least eight bytes apart.
+#[inline(always)]
+fn spread_head(out: &mut [u8], src: usize, dst: usize, offset: usize) -> usize {
+    if offset < 8 {
+        for k in 0..4 {
+            out[dst + k] = out[src + k];
+        }
+        let shifted = src + SPREAD_ADD[offset];
+        chunk::<4>(out, shifted, dst + 4);
+        shifted + 8 - SPREAD_SUB[offset]
+    } else {
+        chunk::<8>(out, src, dst);
+        src + 8
+    }
+}
+
+/// Copies an overlapping match with `offset < 16`: sixteen bytes the
+/// reference's way, then, for a longer match, those sixteen bytes rotated
+/// as a period vector for each further 16-byte chunk.
 #[inline(always)]
 fn shuffle_short_match<S: Simd>(
     simd: S,
     out: &mut [u8],
     src: usize,
-    mut dst: usize,
+    dst: usize,
     offset: usize,
     end: usize,
 ) {
     let offset = offset & 15;
-    let source = u8x16::from_slice(simd, &out[src..src + 16]);
+    let (src, dst) = (idx(src), idx(dst));
+    let src = spread_head(out, src, dst, offset);
+    if dst + 8 >= end {
+        return;
+    }
+    chunk::<8>(out, src, dst + 8);
+    let mut next = dst + 16;
+    if next >= end {
+        return;
+    }
     let rotate = u8x16::from_slice(simd, &ROTATE[offset]);
-    let mut period = simd.swizzle_dyn_u8x16(source, u8x16::from_slice(simd, &PERIOD[offset]));
+    let mut period = u8x16::from_slice(simd, &out[dst..dst + 16]);
     loop {
-        out[dst..dst + 16].copy_from_slice(period.as_slice());
-        dst += 16;
-        if dst >= end {
+        period = simd.swizzle_dyn_u8x16(period, rotate);
+        let at = idx(next);
+        out[at..at + 16].copy_from_slice(period.as_slice());
+        next += 16;
+        if next >= end {
             return;
         }
-        period = simd.swizzle_dyn_u8x16(period, rotate);
     }
 }
 
@@ -184,18 +207,7 @@ fn shuffle_short_match<S: Simd>(
 /// chunks.
 #[inline(always)]
 fn spread_short_match(out: &mut [u8], src: usize, dst: usize, offset: usize, end: usize) {
-    let mut src = src;
-    if offset < 8 {
-        for k in 0..4 {
-            out[dst + k] = out[src + k];
-        }
-        let shifted = src + SPREAD_ADD[offset];
-        chunk::<4>(out, shifted, dst + 4);
-        src = shifted + 8 - SPREAD_SUB[offset];
-    } else {
-        chunk::<8>(out, src, dst);
-        src += 8;
-    }
+    let mut src = spread_head(out, src, dst, offset);
     let mut dst = dst + 8;
     while dst < end {
         chunk::<8>(out, src, dst);
@@ -291,15 +303,11 @@ mod tests {
     }
 
     #[test]
-    fn shuffle_tables_spread_and_rotate_the_period() {
-        for offset in 1..16 {
-            for lane in 0..16 {
-                assert_eq!(usize::from(PERIOD[offset][lane]), lane % offset);
-                let next = (lane + 16) % offset;
-                assert_eq!(
-                    usize::from(PERIOD[offset][usize::from(ROTATE[offset][lane])]),
-                    next
-                );
+    fn rotating_sixteen_bytes_of_a_period_gives_the_next_sixteen() {
+        for (offset, row) in ROTATE.iter().enumerate().skip(1) {
+            for (lane, &from) in row.iter().enumerate() {
+                assert_eq!(usize::from(from) % offset, (lane + 16) % offset);
+                assert!(usize::from(from) < 16);
             }
         }
     }
