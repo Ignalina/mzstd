@@ -1265,6 +1265,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn column_buffers_through_one_context_compress_like_the_reference() {
+        // One frame per buffer through a single context, as a columnar
+        // writer compresses: the tables keep the earlier frames' entries
+        // (stale candidates and hints), and the matches are 5 to 16 bytes
+        // long, a sequence every 8 or 16 bytes.
+        let buffers = corpus::columns(3, 21);
+        for level in [3, 4] {
+            let requested = RequestedParams {
+                compression_level: level,
+                ..RequestedParams::default()
+            };
+            let expected: alloc::vec::Vec<_> = buffers
+                .iter()
+                .map(|buffer| oracle::compress(buffer, level))
+                .collect();
+            for backend in Backend::available() {
+                let mut engine = Engine::with_backend(backend);
+                for (at, (buffer, expected)) in buffers.iter().zip(&expected).enumerate() {
+                    let mut dst = vec![0u8; compress_bound(buffer.len()).expect("bound")];
+                    let size = compress_once_into(
+                        &mut engine,
+                        &requested,
+                        None,
+                        buffer,
+                        at as u64 + 1,
+                        &mut dst,
+                    )
+                    .expect("compresses");
+                    assert!(
+                        dst[..size] == expected[..],
+                        "{backend} level {level} buffer {at}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Checks `Slots::<MLS, HL, HS>` over tables of `1 << bits_l` and
     /// `1 << bits_s` entries against the plain hashes, and its look-ahead
     /// load against `try_load64`.
