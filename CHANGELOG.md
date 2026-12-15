@@ -2,16 +2,19 @@
 
 ## Unreleased
 
-- **Decoding sequences is faster.** Nearly all of a block's sequences
-  are now decoded and executed in a loop of its own
+- **Decoding sequences is faster.** A block of 16 sequences or more is
+  now decoded and executed in a loop of its own
   (`Executor::run_stretch`): a separate function that works on copies of
   the decoder's state, carries table rows in place of states, and holds
-  no call. The old loop stored its bit container and FSE states for every
-  sequence, because they shared a struct with the repeat offsets, which
-  are indexed by a value from the stream; it remains for the sequences
-  near the start of a bitstream and for small blocks. Output and errors
-  are unchanged. Decoding takes 4-5% less time on column buffers, 3-4% less
-  on text and 3% less on a 1 MiB binary (i9-13900K, AVX2).
+  no call, not even for the refills near the start of the bitstream
+  (`BitContainer::reload_in_line`). The old loop stored its bit container
+  and FSE states for every sequence, because they shared a struct with
+  the repeat offsets, which are indexed by a value from the stream; it
+  remains for small blocks, with the same refills. Output and errors are
+  unchanged. Decoding takes 10% less time on column buffers, 8-10% less
+  on text, 7% less on a 1 MiB binary and 6% less on small frames with a
+  dictionary (i9-13900K, AVX2); on the columns it now takes 1% longer
+  than zstd 1.6.0 does, where it took 13% longer.
 - **Decoding is faster where matches are short and close**, as in columns
   of integers and other fixed-width records. A match with an offset below
   16 used to start with a 16-byte load of bytes the sequence before it had

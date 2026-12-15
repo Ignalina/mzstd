@@ -75,6 +75,7 @@ classDiagram
         +look(n) / look_nonzero(n) / read(n) / skip(n)
         +reload_fast(src)
         +reload(src) bool
+        +reload_in_line(src)
         +overflowed() bool
         +is_exhausted() bool
     }
@@ -95,7 +96,8 @@ classDiagram
   moves back by `(64 - avail) / 8` bytes. Near the start, the cautious
   refill is cold and takes the container by value so the hot loop can keep
   it in registers. At `pos == 0` it returns directly without that cold
-  call. Valid exhaustion is `pos == 0 && avail == 0`; overreading wraps
+  call. `reload_in_line` is the same refill with nothing out of line,
+  for the sequence loops (see [Sequences](#sequences)). Valid exhaustion is `pos == 0 && avail == 0`; overreading wraps
   `avail` above 64 and refills preserve that overflow until validation
   rejects it. The Huffman weight decoder checks the same overflow state.
 - **`Sentinel`** is the reference's fast-loop stream
@@ -347,14 +349,14 @@ flowchart TD
     Custom --> Init
     Reuse --> Init
     Init --> Next{sequences left?}
-    Next -->|"yes, container 64 bytes or more from the stream's start"| Stretch[Executor::run_stretch: decode and execute while refills move whole words]
+    Next -->|"16 or more, and none of the last 8 was declined"| Stretch[Executor::run_stretch: decode and execute, to the block's last sequence]
     Stretch -->|zero repeat offset| EOff[Offset]
     Stretch -->|literals overrun| ELit[LiteralsOverrun]
     Stretch -->|"a sequence the wildcopies decline, GROW = false"| InPlace[Executor::execute_in_place, cold; the next 8 sequences one at a time]
     Stretch -->|"a sequence the wildcopies decline, GROW = true"| Cold
-    Stretch -->|"within 16 bytes of the start, or none left"| Next
+    Stretch -->|"none left before the last"| Next
     InPlace --> Next
-    Next -->|"yes, nearer the start"| Dec[SequenceDecoder::decode: ZSTD_decodeSequence]
+    Next -->|"fewer, after a declined one, or the last"| Dec[SequenceDecoder::decode: ZSTD_decodeSequence]
     Dec -->|zero repeat offset| EOff
     Dec --> Exe[Executor::execute: ZSTD_execSequence]
     Exe -->|literals overrun| ELit
@@ -427,14 +429,13 @@ flowchart TD
   errors in the old order: block size, offset, output full). Then the loop
   resumes.
 - `Executor::run_stretch` decodes and executes nearly all of a block's
-  sequences: `Executor::run` enters it while the container is at least 64
-  bytes from the stream's start (`BitContainer::is_far_from_start`), and
-  it goes on while two refills in a row can each move a whole word (16
-  bytes, `can_reload_fast_twice`) and the wildcopies take every sequence.
-  The loop of `run` decodes what is left one sequence at a time, as it
-  decodes all of a block whose bitstream is shorter. A sequence the
-  stretch declines is handed back to the caller (`GROW`) or executed by
-  `Executor::execute_in_place`, cold; the next 8 sequences
+  sequences: `Executor::run` enters it when at least 16 (`STRETCH_MIN`)
+  are left before the block's last one, and it goes on to that one while
+  the wildcopies take every sequence. The loop of `run` decodes the last
+  sequence, which leaves the states alone, and all of a block that has
+  fewer: a stretch costs a call and the copies of the state both ways.
+  A sequence the stretch declines is handed back to the caller (`GROW`)
+  or executed by `Executor::execute_in_place`, cold; the next 8 sequences
   (`STRETCH_PAUSE`) are then decoded one at a time, since the ones that
   reach into a dictionary come together and each would end a stretch at
   once. Four things make the stretch what it is:
@@ -449,23 +450,50 @@ flowchart TD
     indexed by a value read from the stream, LLVM does not split an
     aggregate that is indexed by a variable, and so the loop stored and
     reloaded the container and the states for every sequence.
-  - It holds no call. Its refills are `reload_fast`, and a declined
-    sequence ends it. A call inside a loop, however cold, leaves only the
-    six registers a call preserves for what lives across the loop.
+  - It holds no call. A declined sequence ends it, and its refills are
+    `BitContainer::reload_in_line`, whose refill near the stream's start
+    is in line too, where `reload` calls `reload_tail`. A call inside a
+    loop, however cold, leaves only the six registers a call preserves
+    for what lives across the loop. The loop of `run` refills the same
+    way: a block of a few sequences refills near the start every time,
+    and the records with a dictionary took 248 us with `reload` there
+    and take 230 with these.
   - It carries the three current rows (`&SeqRow`) from one sequence to the
     next, not the states: a row is one pointer where a state and its table
     are two registers, and the table is then read once per sequence, for
     the next row. The states are taken from the rows' addresses where the
     stretch ends (`states_of`). With the states carried beside the rows,
     LLVM went back to indexing the tables by them.
-  Against the loop without it, decoding takes 4-5% less time on column
-  buffers, 3-4% less on text and 3% less on a 1 MiB binary, and the loop
-  runs 10% fewer instructions (1894.3M against 2095.8M for 40 passes over
-  the column buffers, where the reference's `ZSTD_decompressSequences`
-  runs 1732.1M); small frames with a dictionary, whose sequences never
-  enter a stretch, take the same time (i9-13900K, AVX2, 2026-12-15,
-  minimum of 400 passes; `decompress-dictionary/records-1000`).
+
+  Against the loop before it, with the short-offset copies, on an i9-13900K with
+  AVX2, 2026-12-15, the minimum of 400 passes (2000 for the records), in
+  microseconds, with the reference's time for the same frames:
+
+  | frames (level 3) | before | now | reference |
+  | --- | --- | --- | --- |
+  | 64 column buffers (`corpus::columns(16, 4)`) | 4152 | 3717 | 3685 |
+  | its 16 buffers of ascending keys | 1143 | 1046 | 979 |
+  | its 16 buffers of small values | 1286 | 1119 | 1137 |
+  | its 16 buffers of decimals | 1289 | 1125 | 1145 |
+  | its 16 buffers of offsets | 400 | 400 | 393 |
+  | `alice29.txt` | 127 | 116.5 | 114.5 |
+  | `corpus::text`, 1 MiB | 591 | 534 | 499 |
+  | `corpus::binary`, 1 MiB | 980 | 910 | 925 |
+  | 1000 records, one frame each, with a dictionary | 245 | 229 | 160 |
+  | the same records without a dictionary | 1292 | 1291 | 1195 |
+
+  The stretch runs 1970.3M instructions for 40 passes over the column
+  buffers, where the old loop ran 2095.8M and the reference's
+  `ZSTD_decompressSequences` runs 1732.1M. The keys show what the entry
+  condition is worth: their sequences take a third of a bit each, a
+  block's bitstream is some 350 bytes, and a stretch that started 64
+  bytes from the stream's start and ended 16 bytes from it, as the first
+  one did, left 18% of them to the loop of `run`.
 - Tried with it and not kept (same host and date):
+  - A stretch for blocks of 4 sequences and more: the records with a
+    dictionary, some 8 sequences a frame and nearly all of them matches
+    into the dictionary, took 273 us where they take 251 without a
+    stretch (both before `run` refilled in line).
   - The same loop inlined in `Executor::run`, with fixed outputs
     executing declined sequences where they are: as fast on columns and
     text, but 11% slower on small frames with a dictionary, and it lost

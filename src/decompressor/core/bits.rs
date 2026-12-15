@@ -131,20 +131,6 @@ impl BitContainer {
         self.pos >= 8
     }
 
-    /// Whether two fast refills in a row apply: each moves at most a word.
-    #[inline(always)]
-    pub(crate) const fn can_reload_fast_twice(&self) -> bool {
-        self.pos >= 16
-    }
-
-    /// Whether the container is far enough from the start of the stream
-    /// for a loop of fast refills to be worth entering: a few sequences'
-    /// worth of bits beyond [`Self::can_reload_fast_twice`].
-    #[inline(always)]
-    pub(crate) const fn is_far_from_start(&self) -> bool {
-        self.pos >= 64
-    }
-
     /// Refills the container when [`Self::can_reload_fast`] holds; the
     /// reference's `BIT_reloadDStreamFast`.
     #[inline(always)]
@@ -175,6 +161,23 @@ impl BitContainer {
         let (next, full) = self.reload_tail(src);
         *self = next;
         full
+    }
+
+    /// [`Self::reload`] with nothing out of line, for a loop that is to
+    /// hold no call: the refill near the stream's start is rare, but a call
+    /// for it, however cold, costs the loop the registers a call does not
+    /// preserve.
+    #[inline(always)]
+    pub(crate) fn reload_in_line(&mut self, src: &[u8]) {
+        if self.can_reload_fast() {
+            self.reload_fast(src);
+        } else if self.pos != 0 && self.avail <= CONTAINER_BITS {
+            let wanted = ((CONTAINER_BITS - self.avail) >> 3) as usize;
+            let step = wanted.min(self.pos);
+            self.pos -= step;
+            self.avail += (step as u32) * 8;
+            self.container = read64(src, self.pos);
+        }
     }
 
     /// The cautious end of [`Self::reload`], near the start of the stream.
@@ -472,6 +475,32 @@ mod tests {
         assert_eq!(bits.read(4), 0b1010);
         assert_eq!(bits.read(4), 0b0101);
         assert!(bits.is_exhausted());
+    }
+
+    #[test]
+    fn refills_in_line_are_the_refills_with_a_call() {
+        // Streams shorter than a word, of a word and longer, read in steps
+        // of every width up to the 57 bits a refill serves, to the last bit
+        // and 200 bits past it.
+        let bytes: [u8; 40] = ::core::array::from_fn(|i| (i * 37 + 11) as u8 | 1);
+        for len in 1..=bytes.len() {
+            let src = &bytes[..len];
+            for width in 1..=57u32 {
+                let mut called = BitContainer::new(src).expect("terminated");
+                let mut in_line = called;
+                for _ in 0..(len * 8 + 200) / width as usize {
+                    assert_eq!(called.read(width), in_line.read(width));
+                    called.reload(src);
+                    in_line.reload_in_line(src);
+                    assert_eq!(
+                        (called.container, called.avail, called.pos),
+                        (in_line.container, in_line.avail, in_line.pos),
+                        "{len} bytes in steps of {width} bits"
+                    );
+                }
+                assert!(in_line.overflowed());
+            }
+        }
     }
 
     #[test]

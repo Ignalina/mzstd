@@ -405,6 +405,10 @@ struct Sequence {
 /// dictionary come together, and each would end a stretch at once.
 const STRETCH_PAUSE: usize = 8;
 
+/// The fewest sequences before a block's last one that are decoded as a
+/// stretch ([`Executor::run_stretch`]); fewer do not repay its call.
+const STRETCH_MIN: usize = 16;
+
 /// The decoding half of the sequence loop: the bitstream, the three FSE
 /// states and the repeat offsets.
 struct SequenceDecoder<'a> {
@@ -429,7 +433,7 @@ impl SequenceDecoder<'_> {
             &mut self.repeat,
             self.rows,
             self.stream,
-            [last, false],
+            last,
         )
     }
 }
@@ -466,10 +470,9 @@ fn states_of(rows: [&[SeqRow; SEQ_TABLE_SIZE]; 3], current: [&SeqRow; 3]) -> [us
 /// in place of the states: a row is one pointer where a state and its
 /// table are two, and the table is then read once, for the next row. The
 /// states `state.1` follow, for whoever goes on from them.
-/// `flags` are whether it is the block's last one, which leaves the
-/// `states` alone, and whether both of its refills can move a whole word
-/// ([`BitContainer::can_reload_fast_twice`]): they then need no test and
-/// no call. Fails on a repeat offset of zero.
+/// The block's `last` sequence leaves the states alone. The refills hold
+/// no call ([`BitContainer::reload_in_line`]). Fails on a repeat offset of
+/// zero.
 #[inline(always)]
 fn decode_sequence<'t>(
     bits: &mut BitContainer,
@@ -477,9 +480,8 @@ fn decode_sequence<'t>(
     repeat: &mut [u32; REP_NUM],
     rows: [&'t [SeqRow; SEQ_TABLE_SIZE]; 3],
     stream: &[u8],
-    flags: [bool; 2],
+    last: bool,
 ) -> Result<Sequence, InvalidDataKind> {
-    let [last, fast] = flags;
     let (current, states) = state;
     let [ll_row, of_row, ml_row] = *current;
 
@@ -520,11 +522,7 @@ fn decode_sequence<'t>(
     }
     let ll_bits = ll_row.extra_bits();
     if ll_bits + ml_bits + of_bits > MID_RELOAD_THRESHOLD {
-        if fast {
-            bits.reload_fast(stream);
-        } else {
-            bits.reload(stream);
-        }
+        bits.reload_in_line(stream);
     }
     let mut literal_length = ll_row.base();
     if ll_bits != 0 {
@@ -537,11 +535,7 @@ fn decode_sequence<'t>(
         let of_state = of_row.next_state() + bits.read(of_row.nb_bits()) as usize;
         *states = [ll_state, of_state, ml_state];
         *current = current_rows(rows, *states);
-        if fast {
-            bits.reload_fast(stream);
-        } else {
-            bits.reload(stream);
-        }
+        bits.reload_in_line(stream);
     }
     Ok(Sequence {
         literal_length,
@@ -602,7 +596,7 @@ impl<const GROW: bool, const AHEAD: bool> Executor<'_, '_, GROW, AHEAD> {
         // The last sequence leaves the states alone; peeling it keeps that
         // test out of the loop.
         while *left != 0 {
-            if wait == 0 && decoder.bits.is_far_from_start() {
+            if wait == 0 && *left >= STRETCH_MIN {
                 // A stretch of sequences in a loop of its own.
                 let Some(sequence) = self.run_stretch(simd, copy, decoder, left)? else {
                     continue;
@@ -632,11 +626,10 @@ impl<const GROW: bool, const AHEAD: bool> Executor<'_, '_, GROW, AHEAD> {
         Ok(None)
     }
 
-    /// Decodes and executes sequences before the block's last one while
-    /// the bitstream refills by whole words and the chunked copies can
-    /// execute them: nearly all of a block. Returns the sequence that
-    /// stopped it, decoded, counted and not executed, or `None` when the
-    /// bitstream came near its start or no sequence is `left`.
+    /// Decodes and executes the `left` sequences before the block's last
+    /// one while the chunked copies can execute them: nearly all of a
+    /// block. Returns the sequence that stopped it, decoded, counted and
+    /// not executed, or `None` when none is left.
     ///
     /// A function of its own, working on copies of the decoder's state and
     /// of its own positions, and with no call inside:
@@ -650,9 +643,10 @@ impl<const GROW: bool, const AHEAD: bool> Executor<'_, '_, GROW, AHEAD> {
     ///   indexed like that stays in memory as a whole. Here the offsets
     ///   are a variable of their own.
     /// - A call in a loop, however cold, leaves what lives across the loop
-    ///   only the six registers a call preserves. So the refills are the
-    ///   ones that need no call ([`BitContainer::can_reload_fast_twice`]),
-    ///   and a sequence the copies decline ends the loop.
+    ///   only the six registers a call preserves. So the refills hold none,
+    ///   near the stream's start either
+    ///   ([`BitContainer::reload_in_line`]), and a sequence the copies
+    ///   decline ends the loop.
     #[fearless_simd_macros::simd]
     #[inline(never)]
     fn run_stretch<S: Simd>(
@@ -680,14 +674,14 @@ impl<const GROW: bool, const AHEAD: bool> Executor<'_, '_, GROW, AHEAD> {
         };
         let mut remaining = *left;
         let outcome = 'stretch: {
-            while remaining != 0 && bits.can_reload_fast_twice() {
+            while remaining != 0 {
                 let sequence = match decode_sequence(
                     &mut bits,
                     (&mut current, &mut states),
                     &mut repeat,
                     rows,
                     stream,
-                    [false, true],
+                    false,
                 ) {
                     Ok(sequence) => sequence,
                     Err(error) => break 'stretch Err(error.into()),
@@ -1429,6 +1423,193 @@ mod tests {
                 small
             ),
             Err(InvalidDataKind::BlockSize)
+        );
+    }
+
+    /// [`backward_stream`] for a stream of any length.
+    fn long_backward_stream(fields: &[(u64, u32)]) -> Vec<u8> {
+        // The marker bit first, then every field from its top bit down:
+        // the order in which the decoder meets them.
+        let mut bits = Vec::from([true]);
+        for &(field, width) in fields {
+            bits.extend((0..width).rev().map(|bit| (field >> bit) & 1 == 1));
+        }
+        bits.reverse();
+        bits.chunks(8)
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .enumerate()
+                    .fold(0, |byte, (i, &bit)| byte | (u8::from(bit) << i))
+            })
+            .collect()
+    }
+
+    /// What a byte by byte execution of a [`stretch_case`] writes and
+    /// leaves as repeat offsets.
+    type Executed = (Vec<u8>, [u32; REP_NUM]);
+
+    /// Sequences of one literal length, offset and match length code each
+    /// (RLE tables), `count` of them, with the extra bits drawn from `seed`:
+    /// the bitstream, and what a byte by byte execution after `history`
+    /// writes for them and leaves as repeat offsets, or `None` when an
+    /// offset reaches before `history`.
+    fn stretch_case(
+        codes: [u8; 3],
+        count: usize,
+        seed: u64,
+        history: &[u8],
+        literals: &[u8],
+    ) -> (Vec<u8>, Option<Executed>) {
+        let [ll_code, of_code, ml_code] = codes.map(usize::from);
+        let mut state = seed;
+        let mut draw = |width: u8| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) & ((1 << width) - 1)
+        };
+        let mut fields = Vec::new();
+        let mut all = history.to_vec();
+        let mut valid = true;
+        let mut reps = REP_START;
+        let mut lp = 0;
+        for _ in 0..count {
+            let of_extra = draw(of_code as u8);
+            let ml_extra = draw(ML_BITS[ml_code]);
+            let ll_extra = draw(LL_BITS[ll_code]);
+            fields.extend([
+                (of_extra, of_code as u32),
+                (ml_extra, u32::from(ML_BITS[ml_code])),
+                (ll_extra, u32::from(LL_BITS[ll_code])),
+            ]);
+            let ll = LL_BASE[ll_code] as usize + ll_extra as usize;
+            let ml = ML_BASE[ml_code] as usize + ml_extra as usize;
+            let value = (1u32 << of_code) + of_extra as u32;
+            let offset = if value > 3 {
+                reps = [value - 3, reps[0], reps[1]];
+                value - 3
+            } else {
+                // The cases keep the literal length above zero, where the
+                // value is the repeat offset's number.
+                let index = value as usize - 1;
+                let offset = reps[index];
+                reps.copy_within(0..index, 1);
+                reps[0] = offset;
+                offset
+            } as usize;
+            if !valid {
+                continue;
+            }
+            all.extend_from_slice(&literals[lp..lp + ll]);
+            lp += ll;
+            if offset > all.len() {
+                valid = false;
+                continue;
+            }
+            for _ in 0..ml {
+                all.push(all[all.len() - offset]);
+            }
+        }
+        all.extend_from_slice(&literals[lp..]);
+        let expected = valid.then(|| (all[history.len()..].to_vec(), reps));
+        (long_backward_stream(&fields), expected)
+    }
+
+    #[test]
+    fn stretches_of_sequences_execute_like_single_ones() {
+        // Blocks of `STRETCH_MIN` sequences and more are decoded in
+        // stretches (`Executor::run_stretch`), to the first bytes of their
+        // bitstreams, where the refills move less than a word. The outputs
+        // that grow leave a stretch for every sequence they have no room
+        // for yet.
+        let literals: Vec<u8> = (0..40_000u32).map(|i| (i % 249) as u8).collect();
+        // Sixteen or seventeen literals and a match of 35 or 36 bytes at
+        // offset 1 to 4; three literals and eight bytes at one of the two
+        // older repeat offsets; the same at offsets 61 to 124.
+        for (codes, count) in [([16, 2, 32], 220), ([3, 1, 5], 900), ([3, 6, 5], 150)] {
+            let count = if cfg!(miri) { count / 3 } else { count * 4 };
+            let history = b"0123456789abcdef".repeat(8);
+            let (stream, expected) = stretch_case(codes, count, 5, &history, &literals);
+            assert!(stream.len() >= 32, "{codes:?}: {} bytes", stream.len());
+            let (expected, expected_reps) = expected.expect("offsets inside the history");
+            let tables = rle_tables(codes[0], codes[1], codes[2]);
+            let mut reps = REP_START;
+            let mut out = history.clone();
+            run(
+                &tables, count, &stream, &literals, &mut reps, &mut out, CONTEXT,
+            )
+            .expect("valid");
+            assert!(out[history.len()..] == expected, "{codes:?}");
+            assert_eq!(reps, expected_reps, "{codes:?}");
+        }
+    }
+
+    #[test]
+    fn stretches_hand_matches_into_a_dictionary_to_the_exact_copy() {
+        // Offsets of 4093 to 8188 in an output that reaches 6600 bytes (a
+        // sixth of that under Miri): matches wholly in the dictionary,
+        // across its end and, natively, inside the output, in any order.
+        let count = if cfg!(miri) { 100 } else { 600 };
+        let dictionary: Vec<u8> = (0..8192u32).map(|i| (i * 7 % 253) as u8).collect();
+        let literals: Vec<u8> = (0..2_000u32).map(|i| (i % 241) as u8).collect();
+        let codes = [3, 12, 5];
+        let (stream, expected) = stretch_case(codes, count, 9, &dictionary, &literals);
+        let (expected, expected_reps) = expected.expect("offsets inside the dictionary");
+        let tables = rle_tables(codes[0], codes[1], codes[2]);
+        let context = BlockContext {
+            dictionary: &dictionary,
+            ..CONTEXT
+        };
+        let mut reps = REP_START;
+        let mut out = Vec::new();
+        run(
+            &tables, count, &stream, &literals, &mut reps, &mut out, context,
+        )
+        .expect("valid");
+        assert!(out == expected);
+        assert_eq!(reps, expected_reps);
+    }
+
+    #[test]
+    fn stretches_report_bad_offsets_and_missing_literals() {
+        let literals: Vec<u8> = (0..4_000u32).map(|i| (i % 241) as u8).collect();
+        // The dictionary case without its dictionary: an offset before the
+        // output's first byte.
+        let codes = [3, 12, 5];
+        let (stream, expected) = stretch_case(codes, 300, 9, &[], &literals);
+        assert_eq!(expected, None);
+        let tables = rle_tables(codes[0], codes[1], codes[2]);
+        assert_eq!(
+            run(
+                &tables,
+                300,
+                &stream,
+                &literals,
+                &mut REP_START.clone(),
+                &mut Vec::new(),
+                CONTEXT,
+            ),
+            Err(InvalidDataKind::Offset)
+        );
+        // Offsets of 61 to 124 after 128 bytes of history are fine, but the
+        // literals end after 100 of the 300 sequences.
+        let codes = [3, 6, 5];
+        let history = [7u8; 128];
+        let (stream, expected) = stretch_case(codes, 300, 9, &history, &literals);
+        assert!(expected.is_some());
+        let tables = rle_tables(codes[0], codes[1], codes[2]);
+        assert_eq!(
+            run(
+                &tables,
+                300,
+                &stream,
+                &literals[..300],
+                &mut REP_START.clone(),
+                &mut history.to_vec(),
+                CONTEXT,
+            ),
+            Err(InvalidDataKind::LiteralsOverrun)
         );
     }
 
