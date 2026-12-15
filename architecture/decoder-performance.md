@@ -389,7 +389,10 @@ flowchart TD
     Dec --> Here{"Executor::execute_here: match inside the dictionary, 32 bytes short of its end, with room for the overlength?"}
     Here -->|yes| DictWild[copy_from_dictionary: wildcopy literals; wildcopy the match from the dictionary]
     DictWild --> Next
-    Here -->|no| Exe[Executor::execute: ZSTD_execSequence]
+    Here -->|no| End{"copy_at_the_end: a fixed output, the sequence ends within 32 bytes of its end, and the match does not overlap what it writes?"}
+    End -->|yes| Short[copy_short: literals and match, exactly, in line]
+    Short --> Next
+    End -->|no| Exe[Executor::execute: ZSTD_execSequence]
     Exe -->|literals overrun| ELit
     Exe -->|match_end + 32 <= out.len| Wild[offset check; wildcopy literals; wildcopy match]
     Exe -->|"else, GROW = false"| Exact[execute_exactly, cold: BlockSize / Offset / OutputFull; exact copies]
@@ -563,6 +566,7 @@ flowchart TD
 | match, 16 <= offset < 32 | 16-byte chunks |
 | match, offset < 16, `Shuffle` | the first 16 bytes as `Scalar` (offset spreading, then one 8-byte chunk); a longer match loads those 16 bytes as a `u8x16` and `ROTATE[offset]` turns each chunk's vector into the next's |
 | match, offset < 16, `Scalar` | the reference's offset spreading (`dec32table`/`dec64table`), then 8-byte chunks |
+| end of a fixed output, match not overlapping what it writes | `copy_short` for literals and match: up to 32 bytes as two overlapping chunks of 16, 8, 4 or 2 bytes, `memcpy` beyond |
 | end of buffer | `execute_exactly`: exact literal copy, `exact_match` doubling copies |
 
 The source of a short-offset match was usually written by the sequence
@@ -607,10 +611,12 @@ it decodes itself, through `Executor::execute_here`:
 ```mermaid
 flowchart TD
     Seq[sequence] --> Has{dictionary?}
-    Has -->|no| Exe[Executor::execute]
+    Has -->|no| End
     Has -->|yes| In{"match starts before the output, inside the dictionary, and ends 32 bytes or more before its end; output and literals have 32 bytes of room"}
     In -->|yes| Chunks[copy_from_dictionary: literals in chunks, then the match in chunks from the dictionary]
-    In -->|no| Exe
+    In -->|no| End{"GROW = false, the sequence ends within 32 bytes of the output's end and inside it, and its match is all in the dictionary or all in the output, at an offset of its length or more"}
+    End -->|yes| Short["copy_at_the_end: copy_short for the literals and for the match"]
+    End -->|no| Exe[Executor::execute]
     Exe -->|"offset > lit_end or > window, or no room"| Exact[execute_exactly, cold: errors; head of the match from the dictionary's tail, the rest from the output]
     Exe -->|else| Wild[wildcopies within the output]
 ```
@@ -641,7 +647,23 @@ frames: 229 us before, 200 us now, 161 us for zstd 1.6.0; 2410M
 instructions for 400 passes before, 2210M now, 1973M for the reference.
 Extending the test to matches that end within 32 bytes of the
 dictionary's end, with an exact copy in line, changed nothing (200 us)
-and was not kept. The dictionary's
+and was not kept.
+
+`copy_at_the_end` is for the end of an output that does not grow. The
+one-shot decoder cuts each frame's output to its declared size, since
+the caller is promised that nothing after it is written, so the last
+sequences of every frame lack the room the chunked copies need: two or
+three of the eight in a record of 120 bytes. They went to
+`execute_exactly`, 78 instructions and two `memcpy` calls each time,
+130 in all. A sequence whose match does not overlap what it writes,
+because it lies in the dictionary or at an offset of its length or more,
+is now copied in line by `copy::copy_short`: up to 32 bytes as two
+chunks that overlap, of 16, 8, 4 or 2 bytes, which is what `memcpy` does
+once it has been called. Whatever else, or anything invalid, is left to
+`execute` and `execute_exactly` as before, with nothing written. The
+thousand records with a dictionary decode in 188 us where they took 200
+(2154M instructions for 400 passes where they took 2210M); frames
+without a dictionary and large frames are unchanged. The dictionary's
 tables are picked once per block (`TableSlot::get`), and its repeat
 offsets once per frame. The index bounds above are unchanged: the cut
 output still starts at the history's first byte or a window before the

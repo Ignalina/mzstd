@@ -16,7 +16,11 @@
   the cold exact path with two `memcpy` calls, and such frames hold little
   else. Output and errors are unchanged. A thousand 120-byte records with
   a trained dictionary decode in 200 us where they took 229 (zstd 1.6.0:
-  161; i9-13900K, AVX2).
+  161; i9-13900K, AVX2). The last sequences of a frame decoded into a
+  slice, which lack the room for chunked copies because the frame's
+  output ends there, are copied in line as well
+  (`Executor::copy_at_the_end`, `copy::copy_short`) when their match does
+  not overlap what it writes: 188 us for the same records.
 - **Decoding sequences is faster.** A block of 16 sequences or more is
   now decoded and executed in a loop of its own
   (`Executor::run_stretch`): a separate function that works on copies of

@@ -1078,8 +1078,8 @@ mod tests {
     }
 
     /// `FSE_decompress_usingDTable_generic` as it is written, over
-    /// [`SlowBits`]; initial states past the start are an error, as they
-    /// are to [`decode_weights`].
+    /// [`SlowBits`], with its check that the initial states were not read
+    /// past the start.
     fn reference_weights(table: &FseTable, stream: &[u8]) -> Result<Vec<u8>, InvalidDataKind> {
         let invalid = InvalidDataKind::HuffmanTable;
         let mut bits = SlowBits::new(stream).ok_or(invalid)?;

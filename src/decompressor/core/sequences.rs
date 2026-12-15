@@ -30,7 +30,7 @@ use super::ahead::prefetch_write;
 use super::bits::BitContainer;
 use super::block::Target;
 use super::copy::{
-    INDEX_LIMIT, MatchCopy, WILDCOPY_OVERLENGTH, exact_match, idx, wildcopy_literals,
+    INDEX_LIMIT, MatchCopy, WILDCOPY_OVERLENGTH, copy_short, exact_match, idx, wildcopy_literals,
     wildcopy_match,
 };
 use super::dictionary::DecoderEntropy;
@@ -720,7 +720,62 @@ impl<const GROW: bool, const AHEAD: bool> Executor<'_, '_, GROW, AHEAD> {
         if !self.dictionary.is_empty() && self.copy_from_dictionary(sequence) {
             return Ok(true);
         }
+        if !GROW && self.copy_at_the_end(sequence) {
+            return Ok(true);
+        }
         self.execute(simd, copy, sequence)
+    }
+
+    /// Executes a sequence that ends within the overlength of the end of
+    /// an output that does not grow, as the last sequences of every frame
+    /// do, when its match does not overlap what it writes: the bytes
+    /// themselves, in line ([`copy_short`]). Returns whether it was one;
+    /// any other is left to [`Self::execute`], with nothing written.
+    ///
+    /// A frame of a hundred bytes has two or three of them, and
+    /// `execute_exactly` with its two `memcpy` calls took 130 instructions
+    /// for each.
+    #[inline(always)]
+    fn copy_at_the_end(&mut self, sequence: Sequence) -> bool {
+        let literal_length = sequence.literal_length as usize;
+        let match_length = sequence.match_length as usize;
+        let offset = sequence.offset as usize;
+        let (op, lp) = (idx(self.op), idx(self.lp));
+        let lit_stop = lp + literal_length;
+        let lit_end = op + literal_length;
+        let match_end = lit_end + match_length;
+        if match_end + WILDCOPY_OVERLENGTH <= self.out.len()
+            || match_end > self.out.len()
+            || match_end > self.block_limit
+            || lit_stop + WILDCOPY_OVERLENGTH > self.lits.len()
+            || offset < match_length
+        {
+            return false;
+        }
+        if offset > lit_end {
+            // All of the match in the dictionary, or not here.
+            let before = offset - lit_end;
+            if before > self.dictionary.len() || match_length > before {
+                return false;
+            }
+            let from = self.dictionary.len() - before;
+            copy_short(&mut self.out[op..lit_end], &self.lits[lp..lit_stop]);
+            copy_short(
+                &mut self.out[lit_end..match_end],
+                &self.dictionary[from..from + match_length],
+            );
+        } else {
+            if offset > self.window {
+                return false;
+            }
+            copy_short(&mut self.out[op..lit_end], &self.lits[lp..lit_stop]);
+            let (history, tail) = self.out[..match_end].split_at_mut(lit_end);
+            let from = lit_end - offset;
+            copy_short(tail, &history[from..from + match_length]);
+        }
+        self.op = match_end;
+        self.lp = lit_stop;
+        true
     }
 
     /// Executes a sequence whose match lies in the dictionary and ends the
@@ -1610,6 +1665,109 @@ mod tests {
             assert!(out == expected, "offset code {of_code}");
             assert_eq!(reps, expected_reps, "offset code {of_code}");
         }
+    }
+
+    #[test]
+    fn sequences_at_the_end_of_a_fixed_output_are_copied_exactly() {
+        // One to five sequences in an output that ends where they do, or a
+        // few literals after: all of them within the overlength of its
+        // end. Literal runs of 1 to 47 bytes and matches of 3 to 46 take
+        // `copy_short` through every size it has. Offsets of 1 to 124 put
+        // a match inside the output, clear of what it writes or
+        // overlapping it; or, with nothing in the output yet, inside a
+        // dictionary of 100 bytes, across its end, or before it, which is
+        // an error.
+        let history: Vec<u8> = (0..100u32).map(|i| (i * 11 % 251) as u8).collect();
+        let thin = cfg!(miri);
+        let ll_codes: &[u8] = if thin {
+            &[2, 22]
+        } else {
+            &[1, 2, 5, 9, 15, 17, 20, 22, 23]
+        };
+        let of_codes: &[u8] = if thin {
+            &[1, 4, 6]
+        } else {
+            &[1, 2, 3, 4, 5, 6]
+        };
+        let ml_codes: &[u8] = if thin {
+            &[2, 36]
+        } else {
+            &[0, 2, 6, 14, 30, 36]
+        };
+        let counts: &[usize] = if thin { &[2] } else { &[1, 2, 5] };
+        let (mut executed, mut refused) = (0, 0);
+        for with_dictionary in [false, true] {
+            for (&ll, &of, &ml, &count) in ll_codes.iter().flat_map(|ll| {
+                of_codes.iter().flat_map(move |of| {
+                    ml_codes
+                        .iter()
+                        .flat_map(move |ml| counts.iter().map(move |count| (ll, of, ml, count)))
+                })
+            }) {
+                let codes = [ll, of, ml];
+                let longest = LL_BASE[usize::from(ll)] as usize + (1 << LL_BITS[usize::from(ll)]);
+                let literals: Vec<u8> = (0..(count * longest) as u32)
+                    .map(|i| (i % 239) as u8 ^ 0x80)
+                    .collect();
+                let seed = u64::from(ll) * 64 + u64::from(of) * 8 + count as u64;
+                let (stream, expected) = stretch_case(codes, count, seed, &history, &literals);
+                let tables = rle_tables(ll, of, ml);
+                let mut bytes = literals.clone();
+                bytes.resize(literals.len() + WILDCOPY_OVERLENGTH, 0xaa);
+                let section = SequenceSection {
+                    count,
+                    stream: &stream,
+                    literals: Literals {
+                        bytes: &bytes,
+                        len: literals.len(),
+                    },
+                };
+                let (start, context) = if with_dictionary {
+                    let context = BlockContext {
+                        dictionary: &history,
+                        ..CONTEXT
+                    };
+                    (0, context)
+                } else {
+                    (history.len(), CONTEXT)
+                };
+                // The output ends with the block; one that failed has room.
+                let len = expected.as_ref().map_or(4096, |(bytes, _)| bytes.len());
+                for backend in Backend::available() {
+                    for copy in [MatchCopy::Scalar, MatchCopy::Shuffle] {
+                        let mut buffer = Vec::from(&history[..start]);
+                        buffer.resize(start + len, 0x55);
+                        let mut repeat = REP_START;
+                        let target = Target {
+                            out: &mut buffer.as_mut_slice(),
+                            op: start,
+                            context,
+                        };
+                        let result = fearless_simd::dispatch!(backend.0, simd => tables.execute(
+                            simd, copy, section, &mut repeat, target
+                        ));
+                        let case = (codes, count, with_dictionary);
+                        match &expected {
+                            Some((expected, expected_reps)) => {
+                                assert_eq!(result, Ok(start + len), "{backend} {case:?}");
+                                assert!(buffer[start..] == expected[..], "{backend} {case:?}");
+                                assert_eq!(repeat, *expected_reps, "{backend} {case:?}");
+                                executed += 1;
+                            }
+                            None => {
+                                assert_eq!(
+                                    result,
+                                    Err(BlockError::Invalid(InvalidDataKind::Offset)),
+                                    "{backend} {case:?}"
+                                );
+                                refused += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(executed > 0 && refused > 0, "{executed} and {refused}");
     }
 
     #[test]

@@ -104,6 +104,40 @@ pub(crate) fn wildcopy_literals(out: &mut [u8], op: usize, lits: &[u8], lp: usiz
     }
 }
 
+/// Copies the first and the last `N` bytes of `src` to those of `dst`: all
+/// of it, for slices of one length from `N` to `2 * N` bytes.
+#[inline(always)]
+fn copy_ends<const N: usize>(dst: &mut [u8], src: &[u8]) {
+    if let (Some(&head), Some(&tail)) = (src.first_chunk::<N>(), src.last_chunk::<N>()) {
+        if let Some(first) = dst.first_chunk_mut::<N>() {
+            *first = head;
+        }
+        if let Some(last) = dst.last_chunk_mut::<N>() {
+            *last = tail;
+        }
+    }
+}
+
+/// Copies `src` to `dst`, which are of one length, exactly, and without a
+/// call when that is at most 32 bytes: as two chunks that overlap, the way
+/// `memcpy` copies them once it has been called. Of two lengths, the
+/// shorter is copied.
+#[inline(always)]
+pub(crate) fn copy_short(dst: &mut [u8], src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    let len = dst.len().min(src.len());
+    let (dst, src) = (&mut dst[..len], &src[..len]);
+    match len {
+        0 => {}
+        1 => dst[0] = src[0],
+        2..=3 => copy_ends::<2>(dst, src),
+        4..=7 => copy_ends::<4>(dst, src),
+        8..=15 => copy_ends::<8>(dst, src),
+        16..=32 => copy_ends::<16>(dst, src),
+        _ => dst.copy_from_slice(src),
+    }
+}
+
 /// Copies a match of `len` bytes from `offset` bytes back to `out[op..]`,
 /// writing whole chunks.
 ///
@@ -253,6 +287,27 @@ mod tests {
 
     fn prefix() -> Vec<u8> {
         (0..64u8).map(|byte| byte.wrapping_mul(37) ^ 0x5a).collect()
+    }
+
+    #[test]
+    fn short_copies_write_every_byte_and_no_other() {
+        let src: Vec<u8> = (0..100u8)
+            .map(|byte| byte.wrapping_mul(29) ^ 0x33)
+            .collect();
+        for len in 0..=80 {
+            for at in [0, 1, 7] {
+                let mut dst = alloc::vec![0xeeu8; len + 16];
+                copy_short(&mut dst[at..at + len], &src[at..at + len]);
+                assert_eq!(dst[at..at + len], src[at..at + len], "{len} bytes at {at}");
+                assert!(
+                    dst[..at]
+                        .iter()
+                        .chain(&dst[at + len..])
+                        .all(|&byte| byte == 0xee),
+                    "{len} bytes at {at}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -57,6 +57,7 @@ run --lib \
     decompressor::core::sequences::tests::outputs_that_stop_growing_short_of_the_overlength_execute_exactly \
     decompressor::core::sequences::tests::stretches_of_sequences_execute_like_single_ones \
     decompressor::core::sequences::tests::matches_into_a_dictionary_are_copied_in_chunks_or_exactly \
+    decompressor::core::sequences::tests::sequences_at_the_end_of_a_fixed_output_are_copied_exactly \
     decompressor::core::sequences::tests::stretches_report_bad_offsets_and_missing_literals
 
 # BorrowedBuf: the encoder's zeroed-ahead destination and the decoder's
