@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Streaming decodes a block from the caller's input.** A session used
+  to copy every block's content into its scratch buffer first; it now
+  does so only for a block that arrives in pieces, and decodes one that
+  is all in the call's input where it lies. Results are unchanged.
+  Streaming 64 KiB at a time takes 0.5-1.2% less time (4 MiB of mixed
+  data: 2729 us where it took 2762; zstd 1.6.0: 2767; i9-13900K).
 - **Small frames decode faster.** A block's Huffman tree description is
   now read by code compiled for the selected SIMD level
   (`HuffmanTable::read_on`: BMI2 bit reads, 32-byte row stores), the
