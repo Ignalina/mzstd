@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Level 3 compresses short and streamed inputs faster.** The `dfast`
+  search tested its candidates with branches whenever the window spanned
+  sixteen long tables, which holds from the first byte of any stream of
+  unknown size and of any input above 1 MiB. A block now takes branches
+  only once eight tables of history (1 MiB at level 3) precede it, and
+  selects until then (`double_fast::takes_branches`). Output is unchanged.
+  Level 3 on the first 1.5 MB of Silesia's files: mozilla 2.91 ms where it
+  took 3.72 (zstd 1.6.0: 2.49), osdb 4.23 from 5.05 (3.99), samba 3.77
+  from 4.43 (3.71), dickens 6.50 from 6.78 (6.56); all 212 MB 652 ms from
+  657 (636). Streamed 64 KiB at a time: mozilla 2.42 ms from 3.26 (2.08),
+  Alice 630 us from 717 (636). Generated text (`corpus::text`, 1 MiB,
+  streamed) is 4% slower, 2.21 ms from 2.12. i9-13900K, AVX2.
 - **Level 3 and 4 are faster where one context writes many small frames.**
   After a match, the `dfast` search hints the processor at the next
   position's two candidates. A reused context keeps its tables, so a

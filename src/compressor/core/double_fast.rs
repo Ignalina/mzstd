@@ -173,7 +173,11 @@ fn compress_block_mls<S: Simd, const MLS: u32>(
     // bounds.
     let in_prefix =
         block.start >= prefix_lowest_index && offset_1.max(offset_2) <= ip - prefix_lowest_index;
-    let branchy = takes_branches(cparams.window_log, cparams.hash_log);
+    let branchy = takes_branches(
+        cparams.window_log,
+        cparams.hash_log,
+        block.start.saturating_sub(prefix_lowest_index),
+    );
     let (literals, [rep_1, rep_2]) = if in_prefix {
         let scan = scan(prefix_lowest_index);
         let ip = (ip - prefix_lowest_index) as usize;
@@ -240,17 +244,32 @@ fn compress_block_mls<S: Simd, const MLS: u32>(
     literals
 }
 
-/// Whether a `dfast` block tests its candidates with branches rather than
-/// selects. A long-table slot goes stale only when nothing overwrites it for
-/// a whole window, which is rare once the window spans sixteen times the
-/// table (level 3 above 1 MiB): the range tests then predict well. With
-/// smaller windows, or tables about as large as the window (level 4), many
-/// entries are stale and a select spares the mispredictions. ClickHouse's
-/// zstd makes the same choice (`useCmov = windowLog < hashLog + 4`); both
-/// forms accept the same candidates, so the output does not change.
-const fn takes_branches(window_log: u32, hash_log: u32) -> bool {
-    window_log >= hash_log + 4
+/// Whether a `dfast` block with `history` bytes of prefix before it tests
+/// its candidates with branches rather than selects. A long-table slot goes
+/// stale only when nothing overwrites it for a whole window, which is rare
+/// once the window spans sixteen times the table (level 3 above 1 MiB): the
+/// range tests then predict well. With smaller windows, or tables about as
+/// large as the window (level 4), many entries are stale and a select
+/// spares the mispredictions. ClickHouse's zstd makes the same choice
+/// (`useCmov = windowLog < hashLog + 4`).
+///
+/// The window's size alone says what a block may reach, not what is there:
+/// a stream of unknown size has the level's whole window from its first
+/// byte, and until the history spans eight times the long table
+/// ([`BRANCH_HISTORY_TABLES`]) many slots are still empty or left by an
+/// earlier frame, and the range tests mispredict. Such blocks select.
+///
+/// Both forms accept the same candidates, so the output does not change.
+const fn takes_branches(window_log: u32, hash_log: u32, history: u32) -> bool {
+    window_log >= hash_log + 4 && history as u64 >= BRANCH_HISTORY_TABLES << hash_log
 }
+
+/// The history a `dfast` block needs before it to take branches, in sizes
+/// of the long table ([`takes_branches`]); 1 MiB at level 3. On 6 MB pieces
+/// of seven Silesia files the level 3 total was 113.7 ms with no minimum,
+/// 112.8 with two tables, 111.8 with four, 111.1 with eight, 111.4 with
+/// twelve and 111.5 with selects alone (i9-13900K, 2026-12-15).
+const BRANCH_HISTORY_TABLES: u64 = 8;
 
 /// The two hash tables a `dfast` block reads and fills.
 struct Tables<'a> {
@@ -1491,16 +1510,24 @@ mod tests {
 
     #[test]
     fn candidates_take_branches_only_where_the_window_dwarfs_the_table() {
-        let branches = |level: i32, size: u64| {
+        let branches = |level: i32, size: u64, history: u32| {
             let cparams = level_cparams(level, size);
-            takes_branches(cparams.window_log, cparams.hash_log)
+            takes_branches(cparams.window_log, cparams.hash_log, history)
         };
-        assert!(branches(3, 4 << 20));
-        assert!(!branches(4, 4 << 20));
-        assert!(!branches(3, 300_000));
-        assert!(!branches(3, 64 << 10));
-        assert!(takes_branches(21, 17));
-        assert!(!takes_branches(20, 17));
+        assert!(branches(3, 4 << 20, 2 << 20));
+        assert!(!branches(4, 4 << 20, 2 << 20));
+        assert!(!branches(3, 300_000, 2 << 20));
+        assert!(!branches(3, 64 << 10, 2 << 20));
+        assert!(takes_branches(21, 17, 1 << 20));
+        assert!(!takes_branches(20, 17, 1 << 20));
+        // A block takes them only once eight tables of history precede it.
+        assert!(!branches(3, 4 << 20, 0));
+        assert!(!takes_branches(21, 17, (1 << 20) - 1));
+        assert!(takes_branches(21, 17, u32::MAX));
+        // Eight of the widest tables are more history than an index can
+        // count, and the product does not wrap.
+        assert!(takes_branches(31, 27, 1 << 30));
+        assert!(!takes_branches(34, 30, u32::MAX));
     }
 
     #[test]

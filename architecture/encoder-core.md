@@ -695,19 +695,50 @@ reference's templates are:
   rebuilt at every position; in dfast it measured faster on single small
   blocks but slower on multi-block inputs (see the known gaps);
 - dfast's prefix and base-relative loops take a `BRANCHY` parameter, chosen
-  per block by `takes_branches(windowLog, hashLog)`: when the window spans
-  at least sixteen times the long table (`windowLog >= hashLog + 4`, level
-  3 above 1 MiB), a slot goes stale only if nothing overwrites it for a
-  whole window, so candidates are tested with branches
-  (`mem::matches64_branchy`, `matches32_branchy`), which then predict well;
-  otherwise (level 4, small windows) the selects above remain. This is the
-  choice ClickHouse's zstd fork makes (`useCmov = windowLog < hashLog + 4`).
-  Both forms accept the same candidates, and the strict lower limit of the
-  second long candidate at `ip + 1` is kept, so output is unchanged in
-  one-shot and streaming compression. silesia.tar at level 3 (one pinned
-  vCPU of a Ryzen 9 7950X VDS, native build, 2026-11-09): 8582M to 8085M
-  instructions per compression (zstd 1.5.7: 6489M); level 4 unchanged at
-  8413-8415M;
+  per block by `takes_branches(windowLog, hashLog, history)`: when the
+  window spans at least sixteen times the long table
+  (`windowLog >= hashLog + 4`, level 3 above 1 MiB), a slot goes stale only
+  if nothing overwrites it for a whole window, so candidates are tested
+  with branches (`mem::matches64_branchy`, `matches32_branchy`), which then
+  predict well; otherwise (level 4, small windows) the selects above
+  remain. This is the choice ClickHouse's zstd fork makes
+  (`useCmov = windowLog < hashLog + 4`). Both forms accept the same
+  candidates, and the strict lower limit of the second long candidate at
+  `ip + 1` is kept, so output is unchanged in one-shot and streaming
+  compression. silesia.tar at level 3 (one pinned vCPU of a Ryzen 9 7950X
+  VDS, native build, 2026-11-09): 8582M to 8085M instructions per
+  compression (zstd 1.5.7: 6489M); level 4 unchanged at 8413-8415M.
+
+  The window says what a block may reach, not what is there, so a block
+  also needs `history`, the prefix before it, to span eight long tables
+  (`BRANCH_HISTORY_TABLES`, 1 MiB at level 3) before it takes branches.
+  Until then many slots are empty, or left by an earlier frame, and the
+  range tests mispredict; a stream of unknown size has the level's whole
+  window from its first byte, so without this every stream took branches
+  however short. Level 3, i9-13900K, 2026-12-15, before, after and
+  zstd 1.6.0, in ms (Silesia files; pieces are a file's first bytes):
+
+  | input | before | after | reference |
+  | --- | --- | --- | --- |
+  | mozilla, 1.5 MB | 3.72 | 2.91 | 2.49 |
+  | osdb, 1.5 MB | 5.05 | 4.23 | 3.99 |
+  | samba, 1.5 MB | 4.43 | 3.77 | 3.71 |
+  | dickens, 1.5 MB | 6.78 | 6.50 | 6.56 |
+  | xml, 1.5 MB | 3.42 | 3.18 | 3.10 |
+  | mozilla, 6 MB | 14.97 | 13.94 | 13.16 |
+  | samba, 6 MB | 15.21 | 14.35 | 13.75 |
+  | dickens, 6 MB | 26.43 | 26.58 | 26.69 |
+  | all twelve files, 212 MB | 657.4 | 652.4 | 635.7 |
+  | mozilla, 1.5 MB, streamed | 3.26 | 2.42 | 2.08 |
+  | dickens, 1.5 MB, streamed | 6.83 | 6.55 | 6.70 |
+  | Alice (152 KB), streamed | 0.717 | 0.630 | 0.636 |
+
+  Streamed inputs go through a session 64 KiB at a time without a declared
+  size. Generated text is the exception: 1 MiB of `corpus::text` streamed
+  took 2.12 ms with branches and 2.21 with selects. With no minimum the
+  seven 6 MB pieces took 113.7 ms in all, with two tables 112.8, four
+  111.8, eight 111.1, twelve 111.4, and with selects alone 111.5; selects
+  alone lose the 212 MB case (667);
 - like the reference, fast and dfast prefetch the input at `ip1 + 64` and
   `ip1 + 128` whenever the step grows (`mem::prefetch_l1`, through the
   `branches` crate). The reference's per-position `ip + 256` on aarch64
@@ -865,10 +896,10 @@ flowchart TD
     B -- yes --> W{"default (MLS, hashLog[, chainLog])?"}
     W -- yes --> CW["fast: compress_scan with constant widths (and ORIGIN when the prefix starts the window); dfast: compress_scan_widths, out of line"]
     W -- no --> CR["compress_scan with run-time widths"]
-    CW --> Y{"fast: history >= 4 << hashLog?"}
+    CW --> Y{"fast: history >= 4 << hashLog? dfast: windowLog >= hashLog + 4 and history >= 8 << hashLog?"}
     CR --> Y
     Y -- yes --> C1["BRANCHY: validity branch, then compare"]
-    Y -- "no, or dfast" --> C2["fast: offset clamped into the history, match only if unclamped; dfast: stand-in word if invalid"]
+    Y -- no --> C2["fast: offset clamped into the history, match only if unclamped; dfast: stand-in word if invalid"]
     B -- no --> D["compress_scan::<.., false, ..>: offsets from the window base, clamp or stand-in"]
     C1 --> E["probe: window load = exit test; fast: enter (read candidate, write index) for ip0 and ip1; dfast: hash slots as Cell refs"]
     C2 --> E
