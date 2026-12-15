@@ -131,6 +131,12 @@ impl BitContainer {
         self.pos >= 8
     }
 
+    /// Whether two fast refills in a row apply: each moves at most a word.
+    #[inline(always)]
+    pub(crate) const fn can_reload_fast_twice(&self) -> bool {
+        self.pos >= 16
+    }
+
     /// Refills the container when [`Self::can_reload_fast`] holds; the
     /// reference's `BIT_reloadDStreamFast`.
     #[inline(always)]

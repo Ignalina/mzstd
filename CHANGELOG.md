@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Decoding sequences is faster.** The sequence loop kept its bit
+  container and FSE states in memory and stored them for every sequence:
+  they shared a struct with the repeat offsets, which are indexed by a
+  value from the stream, and the compiler keeps such a struct in memory as
+  a whole. The loop now works on copies, with the repeat offsets apart,
+  and the part nearly every sequence takes holds no call: a sequence the
+  chunked copies cannot execute, and a bitstream within 16 bytes of its
+  start, leave it. Output and errors are unchanged. Decoding takes 4-5%
+  less time on column buffers, 4% less on text and 3% less on a 1 MiB
+  binary (i9-13900K, AVX2).
 - **Decoding is faster where matches are short and close**, as in columns
   of integers and other fixed-width records. A match with an offset below
   16 used to start with a 16-byte load of bytes the sequence before it had
