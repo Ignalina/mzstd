@@ -587,7 +587,7 @@ impl<const GROW: bool, const AHEAD: bool> Executor<'_, '_, GROW, AHEAD> {
         pending: Option<Sequence>,
     ) -> Result<Option<Sequence>, BlockError> {
         if let Some(sequence) = pending
-            && !self.execute(simd, copy, sequence)?
+            && !self.execute_here(simd, copy, sequence)?
         {
             return Ok(Some(sequence));
         }
@@ -601,11 +601,11 @@ impl<const GROW: bool, const AHEAD: bool> Executor<'_, '_, GROW, AHEAD> {
                 let Some(sequence) = self.run_stretch(simd, copy, decoder, left)? else {
                     continue;
                 };
-                // It declined this one.
-                if GROW {
+                // It declined this one, which the copies from a
+                // dictionary may still take.
+                if !self.execute_here(simd, copy, sequence)? {
                     return Ok(Some(sequence));
                 }
-                self.execute_in_place(sequence)?;
                 // Sequences that reach into a dictionary come together.
                 wait = STRETCH_PAUSE;
                 continue;
@@ -613,13 +613,13 @@ impl<const GROW: bool, const AHEAD: bool> Executor<'_, '_, GROW, AHEAD> {
             wait = wait.saturating_sub(1);
             let sequence = decoder.decode(false)?;
             *left -= 1;
-            if !self.execute(simd, copy, sequence)? {
+            if !self.execute_here(simd, copy, sequence)? {
                 return Ok(Some(sequence));
             }
         }
         if ::core::mem::take(last) {
             let sequence = decoder.decode(true)?;
-            if !self.execute(simd, copy, sequence)? {
+            if !self.execute_here(simd, copy, sequence)? {
                 return Ok(Some(sequence));
             }
         }
@@ -703,30 +703,58 @@ impl<const GROW: bool, const AHEAD: bool> Executor<'_, '_, GROW, AHEAD> {
         outcome
     }
 
-    /// Executes, exactly and in place, a sequence the chunked copies
-    /// declined: one at the end of the output, or with a match that leaves
-    /// it.
-    #[cold]
-    #[inline(never)]
-    fn execute_in_place(&mut self, sequence: Sequence) -> Result<(), BlockError> {
+    /// [`Self::execute`] for the loop of [`Self::run`], which also copies
+    /// a match out of a dictionary in chunks.
+    ///
+    /// Apart from `execute` so that the stretch, which declines such a
+    /// match, compiles as if this did not exist: with the test inside
+    /// `execute` and compiled out of the stretch, the stretch still ran 8%
+    /// more instructions.
+    #[inline(always)]
+    fn execute_here<S: Simd>(
+        &mut self,
+        simd: S,
+        copy: MatchCopy,
+        sequence: Sequence,
+    ) -> Result<bool, BlockError> {
+        if !self.dictionary.is_empty() && self.copy_from_dictionary(sequence) {
+            return Ok(true);
+        }
+        self.execute(simd, copy, sequence)
+    }
+
+    /// Executes a sequence whose match lies in the dictionary and ends the
+    /// overlength short of its end at least, where output and literals
+    /// have room for the overlength: chunks from the dictionary, as the
+    /// literals are chunks from theirs. Returns whether it was one; any
+    /// other is left to [`Self::execute`], with nothing written.
+    ///
+    /// Small frames with a dictionary hold little else, and the exact
+    /// copies took a third of their sequences' time.
+    #[inline(always)]
+    fn copy_from_dictionary(&mut self, sequence: Sequence) -> bool {
         let literal_length = sequence.literal_length as usize;
         let match_length = sequence.match_length as usize;
+        let offset = sequence.offset as usize;
         let (op, lp) = (idx(self.op), idx(self.lp));
         let lit_stop = lp + literal_length;
         let lit_end = op + literal_length;
         let match_end = lit_end + match_length;
-        execute_exactly(
-            self.out,
-            self.lits,
-            [op, lit_end, match_end],
-            [lp, lit_stop],
-            sequence.offset as usize,
-            [self.block_limit, self.window],
-            self.dictionary,
-        )?;
+        let before = offset.wrapping_sub(lit_end);
+        if offset <= lit_end
+            || before > self.dictionary.len()
+            || match_length + WILDCOPY_OVERLENGTH > before
+            || match_end + WILDCOPY_OVERLENGTH > self.out.len()
+            || lit_stop + WILDCOPY_OVERLENGTH > self.lits.len()
+        {
+            return false;
+        }
+        let from = self.dictionary.len() - before;
+        wildcopy_literals(self.out, op, self.lits, lp, literal_length);
+        wildcopy_literals(self.out, lit_end, self.dictionary, from, match_length);
         self.op = match_end;
         self.lp = lit_stop;
-        Ok(())
+        true
     }
 
     /// Executes one sequence, checking it as the reference does. Returns
@@ -1546,29 +1574,42 @@ mod tests {
     }
 
     #[test]
-    fn stretches_hand_matches_into_a_dictionary_to_the_exact_copy() {
-        // Offsets of 4093 to 8188 in an output that reaches 6600 bytes (a
-        // sixth of that under Miri): matches wholly in the dictionary,
-        // across its end and, natively, inside the output, in any order.
-        let count = if cfg!(miri) { 100 } else { 600 };
-        let dictionary: Vec<u8> = (0..8192u32).map(|i| (i * 7 % 253) as u8).collect();
-        let literals: Vec<u8> = (0..2_000u32).map(|i| (i % 241) as u8).collect();
-        let codes = [3, 12, 5];
-        let (stream, expected) = stretch_case(codes, count, 9, &dictionary, &literals);
-        let (expected, expected_reps) = expected.expect("offsets inside the dictionary");
-        let tables = rle_tables(codes[0], codes[1], codes[2]);
-        let context = BlockContext {
-            dictionary: &dictionary,
-            ..CONTEXT
+    fn matches_into_a_dictionary_are_copied_in_chunks_or_exactly() {
+        // Three literals and an eight-byte match at a time, in a block that
+        // the stretch starts and, at the first match that leaves the
+        // output, hands back. Offsets of 1021 to 2044 with 2048 bytes of
+        // dictionary, in an output that reaches 1650 bytes: matches in the
+        // dictionary clear of its end (`Executor::copy_from_dictionary`),
+        // within the overlength of its end and across it (the exact copy),
+        // and inside the output, in any order. Then offsets of 4093 to 8188
+        // with 8192 bytes, to 6600 bytes of output.
+        let cases: &[(u8, usize, usize)] = if cfg!(miri) {
+            &[(10, 2048, 150)]
+        } else {
+            &[(10, 2048, 150), (12, 8192, 600)]
         };
-        let mut reps = REP_START;
-        let mut out = Vec::new();
-        run(
-            &tables, count, &stream, &literals, &mut reps, &mut out, context,
-        )
-        .expect("valid");
-        assert!(out == expected);
-        assert_eq!(reps, expected_reps);
+        for &(of_code, dictionary_len, count) in cases {
+            let dictionary: Vec<u8> = (0..dictionary_len as u32)
+                .map(|i| (i * 7 % 253) as u8)
+                .collect();
+            let literals: Vec<u8> = (0..2_000u32).map(|i| (i % 241) as u8).collect();
+            let codes = [3, of_code, 5];
+            let (stream, expected) = stretch_case(codes, count, 9, &dictionary, &literals);
+            let (expected, expected_reps) = expected.expect("offsets inside the dictionary");
+            let tables = rle_tables(codes[0], codes[1], codes[2]);
+            let context = BlockContext {
+                dictionary: &dictionary,
+                ..CONTEXT
+            };
+            let mut reps = REP_START;
+            let mut out = Vec::new();
+            run(
+                &tables, count, &stream, &literals, &mut reps, &mut out, context,
+            )
+            .expect("valid");
+            assert!(out == expected, "offset code {of_code}");
+            assert_eq!(reps, expected_reps, "offset code {of_code}");
+        }
     }
 
     #[test]

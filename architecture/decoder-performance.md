@@ -352,13 +352,14 @@ flowchart TD
     Next -->|"16 or more, and none of the last 8 was declined"| Stretch[Executor::run_stretch: decode and execute, to the block's last sequence]
     Stretch -->|zero repeat offset| EOff[Offset]
     Stretch -->|literals overrun| ELit[LiteralsOverrun]
-    Stretch -->|"a sequence the wildcopies decline, GROW = false"| InPlace[Executor::execute_in_place, cold; the next 8 sequences one at a time]
-    Stretch -->|"a sequence the wildcopies decline, GROW = true"| Cold
+    Stretch -->|"a sequence the wildcopies decline; the next 8 sequences one at a time"| Here
     Stretch -->|"none left before the last"| Next
-    InPlace --> Next
     Next -->|"fewer, after a declined one, or the last"| Dec[SequenceDecoder::decode: ZSTD_decodeSequence]
     Dec -->|zero repeat offset| EOff
-    Dec --> Exe[Executor::execute: ZSTD_execSequence]
+    Dec --> Here{"Executor::execute_here: match inside the dictionary, 32 bytes short of its end, with room for the overlength?"}
+    Here -->|yes| DictWild[copy_from_dictionary: wildcopy literals; wildcopy the match from the dictionary]
+    DictWild --> Next
+    Here -->|no| Exe[Executor::execute: ZSTD_execSequence]
     Exe -->|literals overrun| ELit
     Exe -->|match_end + 32 <= out.len| Wild[offset check; wildcopy literals; wildcopy match]
     Exe -->|"else, GROW = false"| Exact[execute_exactly, cold: BlockSize / Offset / OutputFull; exact copies]
@@ -434,8 +435,8 @@ flowchart TD
   the wildcopies take every sequence. The loop of `run` decodes the last
   sequence, which leaves the states alone, and all of a block that has
   fewer: a stretch costs a call and the copies of the state both ways.
-  A sequence the stretch declines is handed back to the caller (`GROW`)
-  or executed by `Executor::execute_in_place`, cold; the next 8 sequences
+  A sequence the stretch declines is executed by `Executor::execute_here`,
+  as the loop of `run` executes its own; the next 8 sequences
   (`STRETCH_PAUSE`) are then decoded one at a time, since the ones that
   reach into a dictionary come together and each would end a stretch at
   once. Four things make the stretch what it is:
@@ -481,6 +482,9 @@ flowchart TD
   | `corpus::binary`, 1 MiB | 980 | 910 | 925 |
   | 1000 records, one frame each, with a dictionary | 245 | 229 | 160 |
   | the same records without a dictionary | 1292 | 1291 | 1195 |
+
+  The records with a dictionary then went to 200 us with
+  `Executor::copy_from_dictionary`, below under Dictionaries.
 
   The stretch runs 1970.3M instructions for 40 passes over the column
   buffers, where the old loop ran 2095.8M and the reference's
@@ -561,13 +565,51 @@ valid index.
 
 ### Dictionaries
 
-A dictionary adds nothing to the per-sequence fast path. Its content is
-not copied into the output: `Executor` carries it as a slice that only the
-cold `execute_exactly` reads. The fast path's test is the one it always
-had, `offset > lit_end || offset > window`; a sequence failing it, which
-without a dictionary is always an error, now calls `execute_exactly`,
-which reports the error or, with a dictionary, copies the match's head
-from the dictionary's tail and the rest from the output. The dictionary's
+A dictionary adds nothing to the per-sequence fast path, the stretch. Its
+content is not copied into the output: `Executor` carries it as a slice.
+The stretch's test is the one the fast path always had,
+`offset > lit_end || offset > window`; a sequence failing it ends the
+stretch. The loop of `Executor::run` then executes it, and the sequences
+it decodes itself, through `Executor::execute_here`:
+
+```mermaid
+flowchart TD
+    Seq[sequence] --> Has{dictionary?}
+    Has -->|no| Exe[Executor::execute]
+    Has -->|yes| In{"match starts before the output, inside the dictionary, and ends 32 bytes or more before its end; output and literals have 32 bytes of room"}
+    In -->|yes| Chunks[copy_from_dictionary: literals in chunks, then the match in chunks from the dictionary]
+    In -->|no| Exe
+    Exe -->|"offset > lit_end or > window, or no room"| Exact[execute_exactly, cold: errors; head of the match from the dictionary's tail, the rest from the output]
+    Exe -->|else| Wild[wildcopies within the output]
+```
+
+`copy_from_dictionary` is `copy::wildcopy_literals` twice, the second
+time with the dictionary as the source: a match that lies in the
+dictionary cannot overlap the output, so it is copied as literals are.
+The 32 bytes of the dictionary after the match stand for the overlength
+that the literal buffer has after its literals. Anything else is left to
+`execute`, with nothing written: a match that ends within 32 bytes of
+the dictionary's end or crosses into the output, an offset beyond the
+dictionary, a sequence without room for the overlength. Those reach
+`execute_exactly` as before, which reports the error or copies the
+match's head from the dictionary's tail and the rest from the output.
+
+The test is apart from `execute`, not a branch inside it, because the
+stretch must compile as if it did not exist: as a branch of `execute`
+that a constant turned off in the stretch, it still left the stretch
+with 2122M instructions for 40 passes over the column buffers where it
+has 1970M, and column buffers decoded 6% slower.
+
+Small frames with a dictionary hold little but such matches: the
+thousand records below have some 8 sequences each, nearly all of them
+into the dictionary, and `execute_exactly` with its two `memcpy` calls
+took a third of the instructions their sequences cost. On an i9-13900K
+(AVX2, pinned, 2026-12-15), the minimum of 2000 passes over the thousand
+frames: 229 us before, 200 us now, 161 us for zstd 1.6.0; 2410M
+instructions for 400 passes before, 2210M now, 1973M for the reference.
+Extending the test to matches that end within 32 bytes of the
+dictionary's end, with an exact copy in line, changed nothing (200 us)
+and was not kept. The dictionary's
 tables are picked once per block (`TableSlot::get`), and its repeat
 offsets once per frame. The index bounds above are unchanged: the cut
 output still starts at the history's first byte or a window before the

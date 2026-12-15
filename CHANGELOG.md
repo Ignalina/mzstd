@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Small frames with a dictionary decode faster.** A match that lies
+  inside the dictionary, 32 bytes or more before its end, is now copied in
+  chunks like literals (`Executor::copy_from_dictionary`); it used to take
+  the cold exact path with two `memcpy` calls, and such frames hold little
+  else. Output and errors are unchanged. A thousand 120-byte records with
+  a trained dictionary decode in 200 us where they took 229 (zstd 1.6.0:
+  161; i9-13900K, AVX2).
 - **Decoding sequences is faster.** A block of 16 sequences or more is
   now decoded and executed in a loop of its own
   (`Executor::run_stretch`): a separate function that works on copies of
