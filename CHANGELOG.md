@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Level 3 compresses long streams faster.** A stream longer than its
+  window is searched mostly by `dfast`'s extDict variant, which now picks
+  the segment that holds a table entry with a select instead of a branch,
+  as `fast`'s variant does (`locate`, `segment_matches`,
+  `segment_matches64`), compares a prefix match's first two words inline
+  and keeps its loop's values out of memory. Output is unchanged.
+  Streamed 64 KiB at a time, first 6 MB of Silesia's files: mozilla
+  16.1 ms where it took 17.2 (zstd 1.6.0: 13.7), osdb 21.5 from 22.6
+  (19.6), samba 16.1 from 16.8 (15.4), dickens 29.8 from 30.2 (28.6).
+  i9-13900K, AVX2.
 - **Level 3 compresses short and streamed inputs faster.** The `dfast`
   search tested its candidates with branches whenever the window spanned
   sixteen long tables, which holds from the first byte of any stream of

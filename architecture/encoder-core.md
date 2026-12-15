@@ -863,7 +863,29 @@ reference's templates are:
   Offset matches extend backwards inside the selected slice, and matches
   starting in the external segment are counted out of line
   (`count_from_ext`, `ZSTD_count_2segments`). An external segment shorter
-  than one word never matches;
+  than one word never matches.
+
+  dfast's (`double_fast::compress_block_ext_dict_mls`,
+  `ZSTD_compressBlock_doubleFast_extDict_generic`) looks its table entries
+  up the same way: `locate` selects the external segment from
+  `dict_start_index + 1`, the first index a candidate may have
+  (`matchIndex > dictStartIndex`), or `src`, and `fast::segment_matches`
+  and `segment_matches64` compare the short and the long word there. A
+  long word needs eight bytes, so a segment shorter than that holds no
+  candidate; none can be in the tables, since a position is entered only
+  with the eight bytes that follow it. Repeat offsets keep their own
+  branch, which predicts well. A match inside the prefix counts its first
+  two words inline (`count_behind_simd`), one that starts in the external
+  segment out of line (`count_from_ext`), and the closures hold copies of
+  what they use, so nothing they capture is read back from memory in the
+  loop. A stream longer than its window spends most of its time here:
+  the buffer wraps once per window, and every block is searched this way
+  until the window has left the old segment. Streamed 64 KiB at a time,
+  level 3, first 6 MB of Silesia files, before, after and zstd 1.6.0 in
+  ms (i9-13900K, 2026-12-15): mozilla 17.2, 16.1, 13.7; osdb 22.6, 21.5,
+  19.6; samba 16.8, 16.1, 15.4; nci 9.27, 9.01, 8.62; dickens 30.2, 29.8,
+  28.6. Branch misses over twelve passes of mozilla fell from 8.0M to
+  4.6M;
 - literals go to the sequence store through `SeqStore::store_seq_from`,
   which copies a run of at most 16 bytes as one fixed chunk
   (`ZSTD_copy16`) and cuts the excess. fast's and dfast's prefix loops use
@@ -1198,6 +1220,16 @@ buffers are always large enough) into `EncodeError::Internal`.
 
 ## Known gaps
 
+- dfast's extDict search is a plainer port than its prefix search: no
+  compiled-in table widths, no cells for the slots it will write, no
+  hints. Streams longer than their window run mostly through it and are
+  4-17% slower than the reference at level 3 where one-shot compression
+  of the same bytes is 0-10% slower (2026-12-15, first 6 MB of Silesia
+  files, 64 KiB at a time: mozilla 16.1 ms against 13.7, osdb 21.5
+  against 19.6, samba 16.1 against 15.4, dickens 29.8 against 28.6). The
+  two take the same branch and cache misses there; the port executes a
+  third more instructions. Compiling the widths in changed its
+  instruction count by 2% and was not kept.
 - Measured 2026-11-12 (same host and lzbench build, silesia.tar, exact
   instruction counts and sampled cycles per `mzstd_compress` call): after
   the batched sequence encoder, the cursor for pre-split blocks, the
