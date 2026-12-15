@@ -164,20 +164,28 @@ impl BitContainer {
     }
 
     /// [`Self::reload`] with nothing out of line, for a loop that is to
-    /// hold no call: the refill near the stream's start is rare, but a call
-    /// for it, however cold, costs the loop the registers a call does not
-    /// preserve.
+    /// hold no call, or whose stream is so short that most of its refills
+    /// are near the start: a call for those, however cold, costs the loop
+    /// the registers a call does not preserve.
     #[inline(always)]
-    pub(crate) fn reload_in_line(&mut self, src: &[u8]) {
+    pub(crate) fn reload_in_line(&mut self, src: &[u8]) -> bool {
         if self.can_reload_fast() {
             self.reload_fast(src);
-        } else if self.pos != 0 && self.avail <= CONTAINER_BITS {
-            let wanted = ((CONTAINER_BITS - self.avail) >> 3) as usize;
-            let step = wanted.min(self.pos);
-            self.pos -= step;
-            self.avail += (step as u32) * 8;
-            self.container = read64(src, self.pos);
+            return true;
         }
+        if self.pos == 0 || self.avail > CONTAINER_BITS {
+            // As in `reload`. Least of all at the start: a stream shorter
+            // than a word is all in the container, which no load can
+            // rebuild.
+            return false;
+        }
+        // As `reload_tail`.
+        let wanted = ((CONTAINER_BITS - self.avail) >> 3) as usize;
+        let step = wanted.min(self.pos);
+        self.pos -= step;
+        self.avail += (step as u32) * 8;
+        self.container = read64(src, self.pos);
+        step == wanted
     }
 
     /// The cautious end of [`Self::reload`], near the start of the stream.
@@ -490,8 +498,11 @@ mod tests {
                 let mut in_line = called;
                 for _ in 0..(len * 8 + 200) / width as usize {
                     assert_eq!(called.read(width), in_line.read(width));
-                    called.reload(src);
-                    in_line.reload_in_line(src);
+                    assert_eq!(
+                        called.reload(src),
+                        in_line.reload_in_line(src),
+                        "{len} bytes in steps of {width} bits"
+                    );
                     assert_eq!(
                         (called.container, called.avail, called.pos),
                         (in_line.container, in_line.avail, in_line.pos),

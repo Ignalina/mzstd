@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Small frames decode faster.** A block's Huffman tree description is
+  now read by code compiled for the selected SIMD level
+  (`HuffmanTable::read_on`: BMI2 bit reads, 32-byte row stores), the
+  weight decoder refills in line near the start of its stream, where most
+  of a short stream's refills are, and its last loop keeps both FSE states
+  in registers. Output and errors are unchanged. A thousand 120-byte
+  records, one frame each, decode in 1207 us where they took 1300 (zstd
+  1.6.0: 1190; i9-13900K, AVX2).
 - **Small frames with a dictionary decode faster.** A match that lies
   inside the dictionary, 32 bytes or more before its end, is now copied in
   chunks like literals (`Executor::copy_from_dictionary`); it used to take

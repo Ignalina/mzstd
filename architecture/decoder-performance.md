@@ -27,6 +27,7 @@ sequenceDiagram
     else compressed block
         B->>B: MatchCopy from backend.has_fast_shuffle()
         B->>B: fearless_simd::dispatch!(backend.block_decode_level(), simd => ...)
+        B->>H: #[simd] HuffmanTable::read_on: a tree description
         B->>H: #[simd] kernel: literals
         B->>Q: #[simd] kernel: sequences
     end
@@ -39,6 +40,9 @@ block. The two hot loops are separate `#[fearless_simd_macros::simd]`
 functions: each is compiled per level with that level's target features
 (on AVX2 that includes BMI2, so bit reads use `shrx`/`bzhi`), and keeping
 them apart keeps each loop's register allocation independent.
+`HuffmanTable::read_on`, which reads a block's tree description, is a
+third one, for the same features (see
+[Huffman literals](#huffman-literals)).
 `MatchCopy::Shuffle` is chosen on levels with a native byte shuffle
 (SSSE3 and up, NEON, WASM SIMD); `sse2` and `fallback` use
 `MatchCopy::Scalar`.
@@ -75,7 +79,7 @@ classDiagram
         +look(n) / look_nonzero(n) / read(n) / skip(n)
         +reload_fast(src)
         +reload(src) bool
-        +reload_in_line(src)
+        +reload_in_line(src) bool
         +overflowed() bool
         +is_exhausted() bool
     }
@@ -96,8 +100,10 @@ classDiagram
   moves back by `(64 - avail) / 8` bytes. Near the start, the cautious
   refill is cold and takes the container by value so the hot loop can keep
   it in registers. At `pos == 0` it returns directly without that cold
-  call. `reload_in_line` is the same refill with nothing out of line,
-  for the sequence loops (see [Sequences](#sequences)). Valid exhaustion is `pos == 0 && avail == 0`; overreading wraps
+  call. `reload_in_line` is the same refill, with the same answer, and
+  nothing out of line, for the sequence loops (see
+  [Sequences](#sequences)) and the Huffman weights (see
+  [Huffman literals](#huffman-literals)). Valid exhaustion is `pos == 0 && avail == 0`; overreading wraps
   `avail` above 64 and refills preserve that overflow until validation
   rejects it. The Huffman weight decoder checks the same overflow state.
 - **`Sentinel`** is the reference's fast-loop stream
@@ -119,7 +125,7 @@ classDiagram
 
 ```mermaid
 flowchart TD
-    Read["HuffmanTable::read: weights 4 per refill, rows filled by weight in runs"] --> Kind{four streams?}
+    Read["HuffmanTable::read_on, compiled for the SIMD level: weights 4 per refill, rows filled by weight in runs"] --> Kind{four streams?}
     Kind -->|no| Tail1[decode_tail: HUF_decodeStreamX1]
     Kind -->|yes| Open[open four BitContainers]
     Open --> Fast{every pos >= 8?}
@@ -160,6 +166,30 @@ flowchart TD
   refill while a whole word can be refilled, then follow the reference's
   per-symbol overflow tail. Reading a tree costs about 35% fewer
   instructions than the per-symbol fill, with far fewer mispredictions.
+- A block reads its description through `HuffmanTable::read_on`, a
+  `#[simd]` function of its own into which `read_in_line`, `fill`,
+  `fse::decode_weights` and `FseTable::from_distribution` are inlined, so
+  that they are compiled for the level's instruction set: `shrx` and
+  `bzhi` for the weights' bit reads, `lzcnt` for the table's transitions,
+  32-byte stores for the rows. `HuffmanTable::read` is the same body at
+  the baseline, for a dictionary's table, which is read once. Two more
+  things in `decode_weights` count for small frames, whose description is
+  a few dozen bytes:
+  - Its refills are `BitContainer::reload_in_line`. A weight stream of 50
+    bytes is within a word of its start for a good half of the
+    four-symbol loop's refills, and `reload` calls `reload_tail` for each
+    of those: 12 calls a description on the records below.
+  - The loop after it holds the two states by name and swaps them after
+    each symbol. As an array indexed by the turn they lived in memory
+    (LLVM does not split an aggregate indexed by a variable).
+
+  On a thousand 120-byte records, each its own level-3 frame with its own
+  description (i9-13900K, AVX2, 2026-12-15): 7546 instructions a
+  description where `read`, `decode_weights` and `reload_tail` took 9389
+  (the reference's `HUF_readDTableX1_wksp`, `HUF_readStats`,
+  `FSE_decompress_wksp` and `FSE_buildDTable`: 7908), and the thousand
+  frames decode in 1207 us where they took 1300 (zstd 1.6.0: 1190).
+  Larger inputs, one description to a block of 128 KiB, are unchanged.
 - `single_rounds` splits the four output segments once and walks them as
   fixed-size chunks (`windows`, `single_round`), storing each stream's
   five (or four) symbols straight into its chunk, with no per-stream window
@@ -484,7 +514,9 @@ flowchart TD
   | the same records without a dictionary | 1292 | 1291 | 1195 |
 
   The records with a dictionary then went to 200 us with
-  `Executor::copy_from_dictionary`, below under Dictionaries.
+  `Executor::copy_from_dictionary`, below under Dictionaries, and the
+  records without one to 1207 us with `HuffmanTable::read_on`, above
+  under Huffman literals.
 
   The stretch runs 1970.3M instructions for 40 passes over the column
   buffers, where the old loop ran 2095.8M and the reference's
