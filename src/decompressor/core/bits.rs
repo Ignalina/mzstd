@@ -137,6 +137,14 @@ impl BitContainer {
         self.pos >= 16
     }
 
+    /// Whether the container is far enough from the start of the stream
+    /// for a loop of fast refills to be worth entering: a few sequences'
+    /// worth of bits beyond [`Self::can_reload_fast_twice`].
+    #[inline(always)]
+    pub(crate) const fn is_far_from_start(&self) -> bool {
+        self.pos >= 64
+    }
+
     /// Refills the container when [`Self::can_reload_fast`] holds; the
     /// reference's `BIT_reloadDStreamFast`.
     #[inline(always)]

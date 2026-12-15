@@ -400,121 +400,154 @@ struct Sequence {
     offset: u32,
 }
 
-/// The sequences a block still has to decode.
-#[derive(Clone, Copy)]
-struct Remaining {
-    /// How many before the block's last one.
-    before_last: usize,
-    /// Whether the last one, which leaves the states alone, is still due.
-    last: bool,
-}
+/// Sequences decoded one at a time after [`Executor::run_stretch`]
+/// declined one, before the next stretch: the ones that reach into a
+/// dictionary come together, and each would end a stretch at once.
+const STRETCH_PAUSE: usize = 8;
 
-/// The decoding half of the sequence loop: the bitstream and the three FSE
-/// states. The repeat offsets are kept apart from it: they are indexed by
-/// a value read from the stream, and an aggregate indexed like that stays
-/// in memory as a whole, the container and the states with it.
+/// The decoding half of the sequence loop: the bitstream, the three FSE
+/// states and the repeat offsets.
 struct SequenceDecoder<'a> {
     bits: BitContainer,
     /// Literal length, offset and match length states.
     states: [usize; 3],
+    repeat: [u32; REP_NUM],
     /// Literal length, offset and match length rows.
     rows: [&'a [SeqRow; SEQ_TABLE_SIZE]; 3],
     stream: &'a [u8],
 }
 
 impl SequenceDecoder<'_> {
-    /// Whether the two refills of one sequence can both move a whole word
-    /// towards the start of the stream.
+    /// Decodes the next sequence; the states advance unless it is the
+    /// block's `last`. Fails on a repeat offset of zero.
     #[inline(always)]
-    const fn refills_fast_twice(&self) -> bool {
-        self.bits.can_reload_fast_twice()
+    fn decode(&mut self, last: bool) -> Result<Sequence, InvalidDataKind> {
+        let mut current = current_rows(self.rows, self.states);
+        decode_sequence(
+            &mut self.bits,
+            (&mut current, &mut self.states),
+            &mut self.repeat,
+            self.rows,
+            self.stream,
+            [last, false],
+        )
     }
+}
 
-    /// Decodes the next sequence, the reference's `ZSTD_decodeSequence`;
-    /// the states advance unless it is the block's `last`. Fails on a
-    /// repeat offset of zero.
-    ///
-    /// `fast` promises [`Self::refills_fast_twice`]: both refills then move
-    /// a whole word, with no test and no call.
-    #[inline(always)]
-    fn decode(
-        &mut self,
-        repeat: &mut [u32; REP_NUM],
-        last: bool,
-        fast: bool,
-    ) -> Result<Sequence, InvalidDataKind> {
-        let [ll_rows, of_rows, ml_rows] = self.rows;
-        let [ll_state, of_state, ml_state] = self.states;
-        let ll_row = seq_row(ll_rows, ll_state);
-        let of_row = seq_row(of_rows, of_state);
-        let ml_row = seq_row(ml_rows, ml_state);
-        let bits = &mut self.bits;
+/// The rows the `states` stand on, literal length, offset and match
+/// length.
+#[inline(always)]
+fn current_rows(rows: [&[SeqRow; SEQ_TABLE_SIZE]; 3], states: [usize; 3]) -> [&SeqRow; 3] {
+    [
+        seq_row(rows[0], states[0]),
+        seq_row(rows[1], states[1]),
+        seq_row(rows[2], states[2]),
+    ]
+}
 
-        let of_bits = of_row.extra_bits();
-        let offset = if of_bits > 1 {
-            let offset = of_row.base().wrapping_add(bits.read(of_bits) as u32);
-            *repeat = [offset, repeat[0], repeat[1]];
-            offset
+/// The states whose rows `current` are: each row's index in its table.
+#[inline(always)]
+fn states_of(rows: [&[SeqRow; SEQ_TABLE_SIZE]; 3], current: [&SeqRow; 3]) -> [usize; 3] {
+    let index = |table: &[SeqRow; SEQ_TABLE_SIZE], row: &SeqRow| {
+        let offset = ::core::ptr::from_ref(row)
+            .addr()
+            .wrapping_sub(table.as_ptr().addr());
+        (offset / size_of::<SeqRow>()) & (SEQ_TABLE_SIZE - 1)
+    };
+    [
+        index(rows[0], current[0]),
+        index(rows[1], current[1]),
+        index(rows[2], current[2]),
+    ]
+}
+
+/// Decodes the next sequence, the reference's `ZSTD_decodeSequence`, from
+/// the rows `state.0`, which a loop carries from one sequence to the next
+/// in place of the states: a row is one pointer where a state and its
+/// table are two, and the table is then read once, for the next row. The
+/// states `state.1` follow, for whoever goes on from them.
+/// `flags` are whether it is the block's last one, which leaves the
+/// `states` alone, and whether both of its refills can move a whole word
+/// ([`BitContainer::can_reload_fast_twice`]): they then need no test and
+/// no call. Fails on a repeat offset of zero.
+#[inline(always)]
+fn decode_sequence<'t>(
+    bits: &mut BitContainer,
+    state: (&mut [&'t SeqRow; 3], &mut [usize; 3]),
+    repeat: &mut [u32; REP_NUM],
+    rows: [&'t [SeqRow; SEQ_TABLE_SIZE]; 3],
+    stream: &[u8],
+    flags: [bool; 2],
+) -> Result<Sequence, InvalidDataKind> {
+    let [last, fast] = flags;
+    let (current, states) = state;
+    let [ll_row, of_row, ml_row] = *current;
+
+    let of_bits = of_row.extra_bits();
+    let offset = if of_bits > 1 {
+        let offset = of_row.base().wrapping_add(bits.read(of_bits) as u32);
+        *repeat = [offset, repeat[0], repeat[1]];
+        offset
+    } else {
+        let ll_zero = ll_row.base() == 0;
+        if of_bits == 0 {
+            if ll_zero {
+                repeat.swap(0, 1);
+            }
+            repeat[0]
         } else {
-            let ll_zero = ll_row.base() == 0;
-            if of_bits == 0 {
-                if ll_zero {
-                    repeat.swap(0, 1);
-                }
-                repeat[0]
+            let index = 1 + usize::from(ll_zero) + bits.read(1) as usize;
+            let offset = if index == REP_NUM {
+                repeat[0].wrapping_sub(1)
             } else {
-                let index = 1 + usize::from(ll_zero) + bits.read(1) as usize;
-                let offset = if index == REP_NUM {
-                    repeat[0].wrapping_sub(1)
-                } else {
-                    repeat[index]
-                };
-                if offset == 0 {
-                    return Err(InvalidDataKind::Offset);
-                }
-                if index != 1 {
-                    repeat[2] = repeat[1];
-                }
-                repeat[1] = repeat[0];
-                repeat[0] = offset;
-                offset
+                repeat[index]
+            };
+            if offset == 0 {
+                return Err(InvalidDataKind::Offset);
             }
-        };
-        let ml_bits = ml_row.extra_bits();
-        let mut match_length = ml_row.base();
-        if ml_bits != 0 {
-            match_length = match_length.wrapping_add(bits.read(ml_bits) as u32);
-        }
-        let ll_bits = ll_row.extra_bits();
-        if ll_bits + ml_bits + of_bits > MID_RELOAD_THRESHOLD {
-            if fast {
-                bits.reload_fast(self.stream);
-            } else {
-                bits.reload(self.stream);
+            if index != 1 {
+                repeat[2] = repeat[1];
             }
+            repeat[1] = repeat[0];
+            repeat[0] = offset;
+            offset
         }
-        let mut literal_length = ll_row.base();
-        if ll_bits != 0 {
-            literal_length = literal_length.wrapping_add(bits.read(ll_bits) as u32);
-        }
-        if !last {
-            // The format's order: literal length, match length, offset.
-            let ll_state = ll_row.next_state() + bits.read(ll_row.nb_bits()) as usize;
-            let ml_state = ml_row.next_state() + bits.read(ml_row.nb_bits()) as usize;
-            let of_state = of_row.next_state() + bits.read(of_row.nb_bits()) as usize;
-            self.states = [ll_state, of_state, ml_state];
-            if fast {
-                bits.reload_fast(self.stream);
-            } else {
-                bits.reload(self.stream);
-            }
-        }
-        Ok(Sequence {
-            literal_length,
-            match_length,
-            offset,
-        })
+    };
+    let ml_bits = ml_row.extra_bits();
+    let mut match_length = ml_row.base();
+    if ml_bits != 0 {
+        match_length = match_length.wrapping_add(bits.read(ml_bits) as u32);
     }
+    let ll_bits = ll_row.extra_bits();
+    if ll_bits + ml_bits + of_bits > MID_RELOAD_THRESHOLD {
+        if fast {
+            bits.reload_fast(stream);
+        } else {
+            bits.reload(stream);
+        }
+    }
+    let mut literal_length = ll_row.base();
+    if ll_bits != 0 {
+        literal_length = literal_length.wrapping_add(bits.read(ll_bits) as u32);
+    }
+    if !last {
+        // The format's order: literal length, match length, offset.
+        let ll_state = ll_row.next_state() + bits.read(ll_row.nb_bits()) as usize;
+        let ml_state = ml_row.next_state() + bits.read(ml_row.nb_bits()) as usize;
+        let of_state = of_row.next_state() + bits.read(of_row.nb_bits()) as usize;
+        *states = [ll_state, of_state, ml_state];
+        *current = current_rows(rows, *states);
+        if fast {
+            bits.reload_fast(stream);
+        } else {
+            bits.reload(stream);
+        }
+    }
+    Ok(Sequence {
+        literal_length,
+        match_length,
+        offset,
+    })
 }
 
 /// The executing half of the sequence loop: literals and matches copied
@@ -546,32 +579,97 @@ struct Executor<'a, 'b, const GROW: bool, const AHEAD: bool> {
 }
 
 impl<const GROW: bool, const AHEAD: bool> Executor<'_, '_, GROW, AHEAD> {
-    /// Executes `pending`, then decodes and executes the sequences `rest`
-    /// counts, until one stops the loop; that sequence is returned
-    /// unexecuted.
+    /// Executes `pending`, then decodes and executes the `left` sequences
+    /// before the last one, and the last one unless `last` was taken,
+    /// until one stops the loop; that sequence is returned unexecuted.
     #[inline(always)]
     fn run<S: Simd>(
         &mut self,
         simd: S,
         copy: MatchCopy,
         decoder: &mut SequenceDecoder<'_>,
-        repeat: &mut [u32; REP_NUM],
-        rest: &mut Remaining,
+        left: &mut usize,
+        last: &mut bool,
         pending: Option<Sequence>,
     ) -> Result<Option<Sequence>, BlockError> {
-        // The loop works on copies of the decoder's and its own state and
-        // stores them back where it ends. Through `decoder` and `self` each
-        // sequence stored its states, the bit container and both
-        // positions to memory, since the cold calls in the loop may read
-        // what a reference points at; copies that no reference reaches
-        // stay in registers or in spill slots of the allocator's choosing.
-        let mut local = SequenceDecoder {
-            bits: decoder.bits,
-            states: decoder.states,
-            rows: decoder.rows,
-            stream: decoder.stream,
-        };
-        let mut executor = Executor::<GROW, AHEAD> {
+        if let Some(sequence) = pending
+            && !self.execute(simd, copy, sequence)?
+        {
+            return Ok(Some(sequence));
+        }
+        // Sequences to decode one at a time before the next stretch.
+        let mut wait = 0usize;
+        // The last sequence leaves the states alone; peeling it keeps that
+        // test out of the loop.
+        while *left != 0 {
+            if wait == 0 && decoder.bits.is_far_from_start() {
+                // A stretch of sequences in a loop of its own.
+                let Some(sequence) = self.run_stretch(simd, copy, decoder, left)? else {
+                    continue;
+                };
+                // It declined this one.
+                if GROW {
+                    return Ok(Some(sequence));
+                }
+                self.execute_in_place(sequence)?;
+                // Sequences that reach into a dictionary come together.
+                wait = STRETCH_PAUSE;
+                continue;
+            }
+            wait = wait.saturating_sub(1);
+            let sequence = decoder.decode(false)?;
+            *left -= 1;
+            if !self.execute(simd, copy, sequence)? {
+                return Ok(Some(sequence));
+            }
+        }
+        if ::core::mem::take(last) {
+            let sequence = decoder.decode(true)?;
+            if !self.execute(simd, copy, sequence)? {
+                return Ok(Some(sequence));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Decodes and executes sequences before the block's last one while
+    /// the bitstream refills by whole words and the chunked copies can
+    /// execute them: nearly all of a block. Returns the sequence that
+    /// stopped it, decoded, counted and not executed, or `None` when the
+    /// bitstream came near its start or no sequence is `left`.
+    ///
+    /// A function of its own, working on copies of the decoder's state and
+    /// of its own positions, and with no call inside:
+    ///
+    /// - Inlined into [`SequenceTables::execute`], the loop shared its
+    ///   registers with everything else there, and what the allocator did
+    ///   with it changed with code that never runs in it.
+    /// - Through `decoder`, the container and the states were stored for
+    ///   every sequence. They share a struct with the repeat offsets, which
+    ///   are indexed by a value read from the stream, and an aggregate
+    ///   indexed like that stays in memory as a whole. Here the offsets
+    ///   are a variable of their own.
+    /// - A call in a loop, however cold, leaves what lives across the loop
+    ///   only the six registers a call preserves. So the refills are the
+    ///   ones that need no call ([`BitContainer::can_reload_fast_twice`]),
+    ///   and a sequence the copies decline ends the loop.
+    #[fearless_simd_macros::simd]
+    #[inline(never)]
+    fn run_stretch<S: Simd>(
+        &mut self,
+        simd: S,
+        copy: MatchCopy,
+        decoder: &mut SequenceDecoder<'_>,
+        left: &mut usize,
+    ) -> Result<Option<Sequence>, BlockError> {
+        let mut bits = decoder.bits;
+        let mut current = current_rows(decoder.rows, decoder.states);
+        // Written by each sequence and never read: the loop carries the
+        // rows alone, and the states are taken from them where it ends.
+        let mut states = decoder.states;
+        let mut repeat = decoder.repeat;
+        let (rows, stream) = (decoder.rows, decoder.stream);
+        let mut executor = Executor::<true, AHEAD> {
             out: &mut *self.out,
             op: self.op,
             lits: self.lits,
@@ -580,148 +678,40 @@ impl<const GROW: bool, const AHEAD: bool> Executor<'_, '_, GROW, AHEAD> {
             window: self.window,
             dictionary: self.dictionary,
         };
-        let mut offsets = *repeat;
-        let Remaining {
-            before_last: mut remaining,
-            last: mut peeled,
-        } = *rest;
-        // A decoded sequence the chunked copies could not execute.
-        let mut stalled = pending;
-        macro_rules! decode {
-            ($run:lifetime, $last:literal, $fast:literal) => {
-                match local.decode(&mut offsets, $last, $fast) {
+        let mut remaining = *left;
+        let outcome = 'stretch: {
+            while remaining != 0 && bits.can_reload_fast_twice() {
+                let sequence = match decode_sequence(
+                    &mut bits,
+                    (&mut current, &mut states),
+                    &mut repeat,
+                    rows,
+                    stream,
+                    [false, true],
+                ) {
                     Ok(sequence) => sequence,
-                    Err(error) => break $run Err(error.into()),
-                }
-            };
-        }
-        macro_rules! execute {
-            ($run:lifetime, $sequence:ident) => {
-                match executor.execute(simd, copy, $sequence) {
+                    Err(error) => break 'stretch Err(error.into()),
+                };
+                remaining -= 1;
+                match executor.execute(simd, copy, sequence) {
                     Ok(true) => {}
-                    Ok(false) => {
-                        stalled = Some($sequence);
-                        continue $run;
-                    }
-                    Err(error) => break $run Err(error),
-                }
-            };
-        }
-        let outcome = 'run: loop {
-            if let Some(sequence) = stalled.take() {
-                if GROW {
-                    // Handed back after the output grew: once more, or
-                    // back to the caller.
-                    match executor.execute(simd, copy, sequence) {
-                        Ok(true) => {}
-                        Ok(false) => break 'run Ok(Some(sequence)),
-                        Err(error) => break 'run Err(error),
-                    }
-                } else if let Err(error) = executor.execute_in_place(sequence) {
-                    break 'run Err(error);
+                    Ok(false) => break 'stretch Ok(Some(sequence)),
+                    Err(error) => break 'stretch Err(error),
                 }
             }
-            // The loop nearly every sequence takes holds no call: a
-            // sequence the chunked copies cannot execute leaves it, and so
-            // does a bitstream within two words of its start. With a call
-            // inside, whatever lives across the loop has to share the six
-            // registers a call preserves, and the rest is reloaded from
-            // the stack for each sequence.
-            // The last sequence leaves the states alone; peeling it keeps
-            // that test out of the loops.
-            while remaining != 0 && local.refills_fast_twice() {
-                let sequence = decode!('run, false, true);
-                remaining -= 1;
-                execute!('run, sequence);
-            }
-            while remaining != 0 {
-                let sequence = decode!('run, false, false);
-                remaining -= 1;
-                execute!('run, sequence);
-            }
-            if ::core::mem::take(&mut peeled) {
-                let sequence = decode!('run, true, false);
-                execute!('run, sequence);
-            }
-            break 'run Ok(None);
+            Ok(None)
         };
         (self.op, self.lp) = (executor.op, executor.lp);
-        decoder.bits = local.bits;
-        decoder.states = local.states;
-        *repeat = offsets;
-        *rest = Remaining {
-            before_last: remaining,
-            last: peeled,
-        };
+        decoder.bits = bits;
+        decoder.states = states_of(rows, current);
+        decoder.repeat = repeat;
+        *left = remaining;
         outcome
     }
 
-    /// Executes one sequence with chunked copies, checking it as the
-    /// reference does. Returns `false`, having written nothing, when they
-    /// cannot execute it: it lacks room for the overlength, or its match
-    /// leaves the output or the window. The caller grows the output or
-    /// executes it in place ([`Self::execute_in_place`]).
-    #[inline(always)]
-    fn execute<S: Simd>(
-        &mut self,
-        simd: S,
-        copy: MatchCopy,
-        sequence: Sequence,
-    ) -> Result<bool, BlockError> {
-        let literal_length = sequence.literal_length as usize;
-        let match_length = sequence.match_length as usize;
-        let offset = sequence.offset as usize;
-        // Masked operands keep every sum below 2^34, so the compiler knows
-        // they do not wrap and can relate the tests below to the copies'
-        // own bounds checks.
-        let (op, lp) = (idx(self.op), idx(self.lp));
-        let lit_stop = lp + literal_length;
-        if lit_stop + WILDCOPY_OVERLENGTH > self.lits.len() {
-            return Err(InvalidDataKind::LiteralsOverrun.into());
-        }
-        let lit_end = op + literal_length;
-        let match_end = lit_end + match_length;
-        // Within the block's maximum with room for the overlength, and not
-        // into a dictionary, past the window, or invalid.
-        if match_end + WILDCOPY_OVERLENGTH > self.out.len()
-            || offset > lit_end
-            || offset > self.window
-        {
-            return Ok(false);
-        }
-        wildcopy_literals(self.out, op, self.lits, lp, literal_length);
-        if offset >= 32 {
-            // The first chunk here, where the room test above bounds
-            // it; most matches need no other.
-            // The history ends at the literals' end, so its last
-            // `offset` bytes hold the whole chunk.
-            let (history, tail) = self.out.split_at_mut(lit_end);
-            let source = &history[lit_end - offset..];
-            tail[..32].copy_from_slice(&source[..32]);
-            if match_length > 32 {
-                wildcopy_match(
-                    simd,
-                    copy,
-                    self.out,
-                    lit_end + 32,
-                    offset,
-                    match_length - 32,
-                );
-            }
-        } else {
-            wildcopy_match(simd, copy, self.out, lit_end, offset, match_length);
-        }
-        if AHEAD {
-            prefetch_write(self.out, match_end + BLOCK_SIZE_MAX);
-        }
-        self.op = match_end;
-        self.lp = lit_stop;
-        Ok(true)
-    }
-
-    /// Executes a sequence [`Self::execute`] declined, exactly and in
-    /// place, as the reference does at the end of the output and for a
-    /// match that leaves it.
+    /// Executes, exactly and in place, a sequence the chunked copies
+    /// declined: one at the end of the output, or with a match that leaves
+    /// it.
     #[cold]
     #[inline(never)]
     fn execute_in_place(&mut self, sequence: Sequence) -> Result<(), BlockError> {
@@ -743,6 +733,94 @@ impl<const GROW: bool, const AHEAD: bool> Executor<'_, '_, GROW, AHEAD> {
         self.op = match_end;
         self.lp = lit_stop;
         Ok(())
+    }
+
+    /// Executes one sequence, checking it as the reference does. Returns
+    /// `false`, having written nothing, when `GROW` is set and the
+    /// wildcopies cannot execute it: it lacks room for the overlength, or
+    /// its match leaves the output or the window.
+    #[inline(always)]
+    fn execute<S: Simd>(
+        &mut self,
+        simd: S,
+        copy: MatchCopy,
+        sequence: Sequence,
+    ) -> Result<bool, BlockError> {
+        let literal_length = sequence.literal_length as usize;
+        let match_length = sequence.match_length as usize;
+        let offset = sequence.offset as usize;
+        // Masked operands keep every sum below 2^34, so the compiler knows
+        // they do not wrap and can relate the tests below to the copies'
+        // own bounds checks.
+        let (op, lp) = (idx(self.op), idx(self.lp));
+        let lit_stop = lp + literal_length;
+        if lit_stop + WILDCOPY_OVERLENGTH > self.lits.len() {
+            return Err(InvalidDataKind::LiteralsOverrun.into());
+        }
+        let lit_end = op + literal_length;
+        let match_end = lit_end + match_length;
+        if match_end + WILDCOPY_OVERLENGTH <= self.out.len() {
+            // Within the block's maximum, with room for the overlength.
+            if offset > lit_end || offset > self.window {
+                // Into a dictionary, past the window with one, or invalid.
+                if GROW {
+                    return Ok(false);
+                }
+                execute_exactly(
+                    self.out,
+                    self.lits,
+                    [op, lit_end, match_end],
+                    [lp, lit_stop],
+                    offset,
+                    [self.block_limit, self.window],
+                    self.dictionary,
+                )?;
+                self.op = match_end;
+                self.lp = lit_stop;
+                return Ok(true);
+            }
+            wildcopy_literals(self.out, op, self.lits, lp, literal_length);
+            if offset >= 32 {
+                // The first chunk here, where the room test above bounds
+                // it; most matches need no other.
+                // The history ends at the literals' end, so its last
+                // `offset` bytes hold the whole chunk.
+                let (history, tail) = self.out.split_at_mut(lit_end);
+                let source = &history[lit_end - offset..];
+                tail[..32].copy_from_slice(&source[..32]);
+                if match_length > 32 {
+                    wildcopy_match(
+                        simd,
+                        copy,
+                        self.out,
+                        lit_end + 32,
+                        offset,
+                        match_length - 32,
+                    );
+                }
+            } else {
+                wildcopy_match(simd, copy, self.out, lit_end, offset, match_length);
+            }
+            if AHEAD {
+                prefetch_write(self.out, match_end + BLOCK_SIZE_MAX);
+            }
+        } else {
+            if GROW {
+                return Ok(false);
+            }
+            execute_exactly(
+                self.out,
+                self.lits,
+                [op, lit_end, match_end],
+                [lp, lit_stop],
+                offset,
+                [self.block_limit, self.window],
+                self.dictionary,
+            )?;
+        }
+        self.op = match_end;
+        self.lp = lit_stop;
+        Ok(true)
     }
 }
 
@@ -960,10 +1038,10 @@ impl SequenceTables {
             )
             .ok_or(missing)?;
         let bits = BitContainer::new(stream).ok_or(InvalidDataKind::SequenceStream)?;
-        let mut repeat = *reps;
         let mut decoder = SequenceDecoder {
             bits,
             states: [0; 3],
+            repeat: *reps,
             rows: [ll_table.rows, of_table.rows, ml_table.rows],
             stream,
         };
@@ -985,10 +1063,8 @@ impl SequenceTables {
         let mut lp = 0;
         // Callers handle empty sections themselves.
         debug_assert!(count > 0);
-        let mut rest = Remaining {
-            before_last: count - 1,
-            last: true,
-        };
+        let mut left = count - 1;
+        let mut last = true;
         if !room.grows() {
             // A whole room of the largest block after this one's: every
             // address the loop prefetches then lies in the output.
@@ -1004,14 +1080,14 @@ impl SequenceTables {
                         window,
                         dictionary,
                     };
-                    executor.run(simd, copy, &mut decoder, &mut repeat, &mut rest, None)?;
+                    executor.run(simd, copy, &mut decoder, &mut left, &mut last, None)?;
                     (executor.op, executor.lp)
                 }};
             }
             (op, lp) = if ahead { fixed!(true) } else { fixed!(false) };
         }
         let mut pending = None;
-        while rest.before_last != 0 || rest.last || pending.is_some() {
+        while left != 0 || last || pending.is_some() {
             let mut executor = Executor::<true, false> {
                 out: cut_output(room.buffer(), base, room_end),
                 op,
@@ -1025,8 +1101,8 @@ impl SequenceTables {
                 simd,
                 copy,
                 &mut decoder,
-                &mut repeat,
-                &mut rest,
+                &mut left,
+                &mut last,
                 pending.take(),
             )?;
             (op, lp) = (executor.op, executor.lp);
@@ -1086,7 +1162,7 @@ impl SequenceTables {
         }
         let end = op + rest;
         room.put(base + op, &lits[lp..lit_len])?;
-        *reps = repeat;
+        *reps = decoder.repeat;
         Ok(base + end)
     }
 }

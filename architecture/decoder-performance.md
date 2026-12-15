@@ -347,15 +347,20 @@ flowchart TD
     Custom --> Init
     Reuse --> Init
     Init --> Next{sequences left?}
-    Next -->|"yes, stream 16 bytes or more from its start"| Dec[SequenceDecoder::decode, fast: ZSTD_decodeSequence with whole-word refills]
-    Next -->|"yes, nearer the start"| Slow[SequenceDecoder::decode: refills may be partial, cold call]
-    Slow --> Exe
-    Dec -->|zero repeat offset| EOff[Offset]
+    Next -->|"yes, container 64 bytes or more from the stream's start"| Stretch[Executor::run_stretch: decode and execute while refills move whole words]
+    Stretch -->|zero repeat offset| EOff[Offset]
+    Stretch -->|literals overrun| ELit[LiteralsOverrun]
+    Stretch -->|"a sequence the wildcopies decline, GROW = false"| InPlace[Executor::execute_in_place, cold; the next 8 sequences one at a time]
+    Stretch -->|"a sequence the wildcopies decline, GROW = true"| Cold
+    Stretch -->|"within 16 bytes of the start, or none left"| Next
+    InPlace --> Next
+    Next -->|"yes, nearer the start"| Dec[SequenceDecoder::decode: ZSTD_decodeSequence]
+    Dec -->|zero repeat offset| EOff
     Dec --> Exe[Executor::execute: ZSTD_execSequence]
-    Exe -->|literals overrun| ELit[LiteralsOverrun]
-    Exe -->|"match_end + 32 <= out.len, offset inside output and window"| Wild[wildcopy literals; wildcopy match]
-    Exe -->|"else: leave the loop with the sequence, GROW = false"| Exact[Executor::execute_in_place, cold: BlockSize / Offset / OutputFull; exact copies]
-    Exe -->|"else: leave the loop with the sequence, GROW = true"| Cold[back to SequenceTables::execute: append, grow or execute_exactly, then resume]
+    Exe -->|literals overrun| ELit
+    Exe -->|match_end + 32 <= out.len| Wild[offset check; wildcopy literals; wildcopy match]
+    Exe -->|"else, GROW = false"| Exact[execute_exactly, cold: BlockSize / Offset / OutputFull; exact copies]
+    Exe -->|"else, GROW = true"| Cold[leave the loop with the sequence: append, grow or execute_exactly, then resume]
     Wild --> Next
     Exact --> Next
     Cold --> Next
@@ -410,48 +415,69 @@ flowchart TD
   9% more instructions per decode (1645.0M against 1498.0M on silesia.tar
   at `--fast=1`) and 8-12% more time at every level. Portable builds were
   unaffected.
-- `Executor<const GROW: bool>`: every output leaves the loop with any
-  sequence the wildcopies cannot take (no room for the overlength, a match
-  before the output or past the window). Fixed outputs
-  (`decompress_to_slice`, streaming `History`, and `UninitOutput`, which
-  zeroes a block's room before the block) then run
-  `Executor::execute_in_place`, cold and out of line, and re-enter the
-  loop. Growing outputs (`VecOutput`) hand the sequence back: the cold
+- `Executor<const GROW: bool>`: fixed outputs (`decompress_to_slice`,
+  streaming `History`) compile to the loop above with `execute_exactly`
+  inline and cold, and so does `UninitOutput`, which zeroes a block's room
+  before the block. Growing outputs (`VecOutput`) leave the
+  loop with any sequence the wildcopies cannot take (no room for the
+  overlength, a match before the output or past the window); the cold
   part of `SequenceTables::execute` appends it when it is at least
   `APPEND_MIN` (1024) bytes and valid, else grows the zeroed room and
   retries it, else runs `execute_exactly` (dictionary, end of output,
   errors in the old order: block size, offset, output full). Then the loop
   resumes.
-- `Executor::run` holds the loop, in three parts: a loop for sequences
-  whose two refills both move a whole word (`BitContainer` at least 16
-  bytes from the stream's start, `can_reload_fast_twice`), a loop for the
-  few sequences nearer the start, and the block's last sequence, which
-  leaves the states alone. The first loop holds no call: its refills are
-  `reload_fast`, and a sequence the wildcopies cannot take leaves it. A
-  call inside the loop, however cold, leaves only the six registers a call
-  preserves for what lives across the loop.
-- The loop works on copies: `run` copies the container, the states, the
-  repeat offsets, the counts and the executor's positions into locals and
-  stores them back where it ends. The repeat offsets are a variable of
-  their own, not a field of `SequenceDecoder`: they are indexed by a value
-  read from the stream, and LLVM does not split an aggregate that is
-  indexed by a variable, so as a field they kept the container and the
-  states in memory with them, stored and reloaded for every sequence.
-  Both changes together take 4-5% off the decode time of column buffers,
-  4% off text and 3% off a 1 MiB binary (i9-13900K, AVX2, 2026-12-15,
-  minimum of 400 passes; the copies alone, with the calls still in the
-  loop, 2-4%). The instruction
-  count of `SequenceTables::execute` did not fall (2117.8M against 2095.8M
-  for 40 passes over the column buffers); what fell is the stores and
-  reloads between a state's update and its next use.
-- Tried on top of that and not kept (same host and date): decoding up to
-  64 sequences ahead of their execution, in one function or with the
-  decoding loop in a function of its own, took 11-15% longer: the
-  bitstream is one dependency chain, and interleaved with the copies it
-  runs alongside them. A reader that holds the stream up to the
-  container's last byte, to drop the position and the refill's bounds
-  test, took 6% longer: the compiler did not prove the shortened slice
-  keeps a word, and selected between it and an empty slice instead.
+- `Executor::run_stretch` decodes and executes nearly all of a block's
+  sequences: `Executor::run` enters it while the container is at least 64
+  bytes from the stream's start (`BitContainer::is_far_from_start`), and
+  it goes on while two refills in a row can each move a whole word (16
+  bytes, `can_reload_fast_twice`) and the wildcopies take every sequence.
+  The loop of `run` decodes what is left one sequence at a time, as it
+  decodes all of a block whose bitstream is shorter. A sequence the
+  stretch declines is handed back to the caller (`GROW`) or executed by
+  `Executor::execute_in_place`, cold; the next 8 sequences
+  (`STRETCH_PAUSE`) are then decoded one at a time, since the ones that
+  reach into a dictionary come together and each would end a stretch at
+  once. Four things make the stretch what it is:
+  - It is a function of its own (`#[simd]`, `#[inline(never)]`). Inlined
+    into `SequenceTables::execute` the loop shared its registers with all
+    of that function, and its speed moved by 5% and more with changes to
+    code that never runs in it.
+  - It works on copies of the container, the states, the repeat offsets,
+    the count and the executor's positions, stored back where it ends, and
+    the repeat offsets are a variable of their own. In `SequenceDecoder`
+    they share a struct with the container and the states; they are
+    indexed by a value read from the stream, LLVM does not split an
+    aggregate that is indexed by a variable, and so the loop stored and
+    reloaded the container and the states for every sequence.
+  - It holds no call. Its refills are `reload_fast`, and a declined
+    sequence ends it. A call inside a loop, however cold, leaves only the
+    six registers a call preserves for what lives across the loop.
+  - It carries the three current rows (`&SeqRow`) from one sequence to the
+    next, not the states: a row is one pointer where a state and its table
+    are two registers, and the table is then read once per sequence, for
+    the next row. The states are taken from the rows' addresses where the
+    stretch ends (`states_of`). With the states carried beside the rows,
+    LLVM went back to indexing the tables by them.
+  Against the loop without it, decoding takes 4-5% less time on column
+  buffers, 3-4% less on text and 3% less on a 1 MiB binary, and the loop
+  runs 10% fewer instructions (1894.3M against 2095.8M for 40 passes over
+  the column buffers, where the reference's `ZSTD_decompressSequences`
+  runs 1732.1M); small frames with a dictionary, whose sequences never
+  enter a stretch, take the same time (i9-13900K, AVX2, 2026-12-15,
+  minimum of 400 passes; `decompress-dictionary/records-1000`).
+- Tried with it and not kept (same host and date):
+  - The same loop inlined in `Executor::run`, with fixed outputs
+    executing declined sequences where they are: as fast on columns and
+    text, but 11% slower on small frames with a dictionary, and it lost
+    its whole gain when the cautious loop next to it changed.
+  - Decoding up to 64 sequences ahead of their execution, in one function
+    or with the decoding loop in a function of its own: 11-15% slower.
+    The bitstream is one dependency chain, and interleaved with the
+    copies it runs alongside them.
+  - A reader that holds the stream up to the container's last byte, to
+    drop the position and the refill's bounds test: 6% slower. The
+    compiler did not prove that the shortened slice keeps a word and
+    selected between it and an empty slice.
 - An offset with more than one extra bit is read with `BitContainer::read`
   (`sub`, `shrx`, `bzhi`), not `look_nonzero`, whose two shifts each need a
   negated count: four instructions fewer per such sequence.
