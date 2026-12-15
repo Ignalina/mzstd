@@ -711,7 +711,12 @@ stateDiagram-v2
   call's input and its declared size fits (`ZSTD_decompressStream`'s
   single-pass shortcut); there is no such path here. On 64 frames of
   64 KiB fed 64 KiB at a time into a 128 KiB buffer the reference takes
-  3725 us and a session 3823 (i9-13900K, 2026-12-15).
+  3725 us and a session 3823 (i9-13900K, 2026-12-15). A trial of such a
+  path took 3802, and 1214 us where a session takes 1220 on a thousand
+  120-byte frames (reference: 1224): a session goes on to the next frame
+  within one call, so only a frame that still finds room in the output
+  can take it, and the copy it saves is small next to the decoding. It
+  was not kept.
 - **Memory.** The streaming history can reach twice the window plus
   128 KiB, where the reference keeps about one window plus two blocks; a
   ring buffer would close the gap. Allocation follows the output actually
