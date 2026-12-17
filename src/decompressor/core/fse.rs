@@ -24,6 +24,23 @@ const MIN_TABLE_LOG: u32 = 5;
 const MAX_TABLE_LOG_DESCRIBED: u32 = 15;
 /// Largest accuracy log of a Huffman weight table.
 const WEIGHT_TABLE_LOG_MAX: u32 = 6;
+/// Weight symbols the reference sizes its weight decoder's workspace for:
+/// `HUF_TABLELOG_MAX`, so symbols `0..=11`.
+const WEIGHT_WORKSPACE_SYMBOLS: usize = 12;
+/// 32-bit words of the workspace `HUF_readStats` lends `FSE_decompress_wksp`,
+/// `HUF_READ_STATS_WORKSPACE_SIZE_U32`.
+const WEIGHT_WORKSPACE_WORDS: usize =
+    decompress_workspace_words(WEIGHT_TABLE_LOG_MAX, WEIGHT_WORKSPACE_SYMBOLS);
+
+/// 32-bit words `FSE_decompress_wksp` needs for a table of `table_log` over
+/// `symbols` symbols, the reference's `FSE_DECOMPRESS_WKSP_SIZE_U32`: the
+/// decoding table and its header, the spreading workspace and the
+/// normalized counts.
+const fn decompress_workspace_words(table_log: u32, symbols: usize) -> usize {
+    let table = 1 + (1usize << table_log);
+    let spread_bytes = 2 * symbols + (1usize << table_log) + 8;
+    table + 1 + spread_bytes.div_ceil(4) + MAX_SYMBOLS / 2 + 1
+}
 /// Weights a compressed Huffman description can produce: every literal but
 /// the implied last one.
 pub(crate) const MAX_WEIGHTS: usize = MAX_LIT as usize;
@@ -648,7 +665,12 @@ pub(crate) fn decode_weights(
 ) -> Result<usize, InvalidDataKind> {
     let invalid = InvalidDataKind::HuffmanTable;
     let (distribution, used) = read_distribution(src, MAX_LIT).map_err(|_| invalid)?;
-    if distribution.table_log > WEIGHT_TABLE_LOG_MAX {
+    // The reference also rejects a table its fixed workspace cannot hold:
+    // at log 6, one that describes a symbol above 11.
+    if distribution.table_log > WEIGHT_TABLE_LOG_MAX
+        || decompress_workspace_words(distribution.table_log, distribution.counts().len())
+            > WEIGHT_WORKSPACE_WORDS
+    {
         return Err(invalid);
     }
     let table = FseTable::from_distribution(distribution.counts(), distribution.table_log);
@@ -957,6 +979,73 @@ mod tests {
             decode_weights(&wide, &mut weights),
             Err(InvalidDataKind::HuffmanTable)
         );
+    }
+
+    #[test]
+    fn weight_workspace_matches_the_reference_macros() {
+        // HUF_READ_STATS_WORKSPACE_SIZE_U32 and FSE_DECOMPRESS_WKSP_SIZE_U32
+        // as the vendored reference computes them.
+        assert_eq!(WEIGHT_WORKSPACE_WORDS, 219);
+        assert_eq!(decompress_workspace_words(6, 13), 220);
+        assert_eq!(decompress_workspace_words(5, 92), 219);
+        assert_eq!(decompress_workspace_words(5, 93), 220);
+    }
+
+    /// A weight description at `log` (5 or 6): `symbols - 1` symbols of
+    /// probability "less than one", then the last symbol takes the rest,
+    /// followed by a short weight stream.
+    fn weight_description(log: u32, symbols: u32) -> Vec<u8> {
+        let size = 1u32 << log;
+        let mut fields = alloc::vec![(log - MIN_TABLE_LOG, 4)];
+        let mut remaining = size + 1;
+        let mut nb_bits = log + 1;
+        for _ in 1..symbols {
+            // A zero is short unless `max` is zero, which leaves no short
+            // values.
+            let max = (2u32 << (nb_bits - 1)) - 1 - remaining;
+            fields.push((0, if max > 0 { nb_bits - 1 } else { nb_bits }));
+            remaining -= 1;
+            if remaining < 1 << (nb_bits - 1) {
+                nb_bits = highbit32(remaining) + 1;
+            }
+        }
+        // The last count is `remaining - 1`, sent as `remaining`, at least
+        // the threshold, in the long form `value + max`.
+        let threshold = 1u32 << (nb_bits - 1);
+        let max = 2 * threshold - 1 - remaining;
+        assert!(remaining >= threshold && remaining >= max);
+        fields.push((remaining + max, nb_bits));
+        let mut src = pack(&fields);
+        src.extend_from_slice(&[0xff, 0xff, 0xff, 0x01]);
+        src
+    }
+
+    #[test]
+    fn weight_tables_too_wide_for_the_reference_workspace_fail() {
+        let mut weights = [0u8; MAX_WEIGHTS + 1];
+        let (distribution, _) = read_distribution(&weight_description(6, 12), MAX_LIT).unwrap();
+        assert_eq!(
+            (distribution.table_log, distribution.counts().len()),
+            (6, 12)
+        );
+        assert!(decode_weights(&weight_description(6, 12), &mut weights).is_ok());
+        // Symbol 12 at log 6 overflows HUF_READ_STATS_WORKSPACE_SIZE.
+        let (distribution, _) = read_distribution(&weight_description(6, 13), MAX_LIT).unwrap();
+        assert_eq!(
+            (distribution.table_log, distribution.counts().len()),
+            (6, 13)
+        );
+        assert_eq!(
+            decode_weights(&weight_description(6, 13), &mut weights),
+            Err(InvalidDataKind::HuffmanTable)
+        );
+        // A 5-bit table leaves room for symbols past 11.
+        let (distribution, _) = read_distribution(&weight_description(5, 13), MAX_LIT).unwrap();
+        assert_eq!(
+            (distribution.table_log, distribution.counts().len()),
+            (5, 13)
+        );
+        assert!(decode_weights(&weight_description(5, 13), &mut weights).is_ok());
     }
 
     #[test]

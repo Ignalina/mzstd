@@ -511,6 +511,11 @@ Invariants each layer relies on:
 - **FSE.** `read_distribution` accepts accuracy logs `5..=15` and requires
   the probabilities to sum exactly to the table size with no symbol above
   the alphabet; callers then cap the log (LL/ML 9, OF 8, Huffman weights 6).
+  Huffman weights are also rejected when `FSE_DECOMPRESS_WKSP_SIZE_U32` of
+  their log and symbol count exceeds the reference's fixed
+  `HUF_READ_STATS_WORKSPACE_SIZE_U32` (sized for log 6 over symbols
+  `0..=11`), so a 6-bit weight table describing symbol 12 or above fails,
+  as `FSE_decompress_wksp` reports `tableLog_tooLarge`.
   `FseTable::from_distribution` follows RFC 8878 section 4.1.1 (and
   matches Appendix A row for row); `SeqTable::fill_rows` spreads the same
   way and adds each symbol's baseline and extra-bit count from static

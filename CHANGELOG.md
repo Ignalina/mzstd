@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Huffman weight tables the reference cannot hold are rejected.** A
+  compressed literals block whose FSE-coded Huffman weights use a 6-bit
+  table describing symbol 12 or above now fails with
+  `InvalidDataKind::HuffmanTable`, as zstd's `HUF_readStats` workspace
+  check rejects it; it used to decode. Found by ClusterFuzzLite
+  (`decompress`).
+- **ClusterFuzzLite image build retries `apt-get`.** A transient Ubuntu
+  mirror sync no longer fails the fuzzing and coverage jobs.
 - **Workspace-wide package metadata.** `version`, `edition`,
   `rust-version`, `license`, `repository` and `homepage` live in the root
   `[workspace.package]`, and `mzstd`, `mzstd-ffi` and `zstd-ffi` inherit

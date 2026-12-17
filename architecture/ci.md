@@ -142,6 +142,10 @@ Rust, and the coverage job builds with the coverage sanitizer. All jobs use
 read-only permissions; corpora, crashes and coverage reports are kept as
 workflow artifacts, ClusterFuzzLite's default storage on GitHub.
 
+The image installs `zip` (for seed corpora) with `apt-get`, retried up to
+five times with a fresh index list and a growing pause, because Ubuntu
+mirrors briefly serve inconsistent indexes while they sync.
+
 ```mermaid
 sequenceDiagram
     participant PR as pull request
