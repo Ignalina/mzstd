@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+## [v0.2.18](https://github.com/M-Compressors/mzstd/releases/tag/v0.2.18) - 2026-12-17
+
+- Update the optional `hotpath` profiling dependency to 0.34.0.
 - **Huffman weight tables the reference cannot hold are rejected.** A
   compressed literals block whose FSE-coded Huffman weights use a 6-bit
   table describing symbol 12 or above now fails with
