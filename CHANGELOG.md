@@ -49,6 +49,28 @@
   unchanged. Decoding takes 2-7% fewer cycles on column buffers and
   2-5% fewer on text and CSV (Threadripper PRO 3975WX, AVX2).
   `benches/decompress.rs` gains the `decompress-frames/columns` group.
+- **Level 3 compresses long streams faster.** A stream longer than its
+  window is searched mostly by `dfast`'s extDict variant, which now picks
+  the segment that holds a table entry with a select instead of a branch,
+  as `fast`'s variant does (`locate`, `segment_matches`,
+  `segment_matches64`), compares a prefix match's first two words inline
+  and keeps its loop's values out of memory. Output is unchanged.
+  Streamed 64 KiB at a time, first 6 MB of Silesia's files: mozilla
+  16.1 ms where it took 17.2 (zstd 1.6.0: 13.7), osdb 21.5 from 22.6
+  (19.6), samba 16.1 from 16.8 (15.4), dickens 29.8 from 30.2 (28.6).
+  i9-13900K, AVX2.
+- **Level 3 compresses short and streamed inputs faster.** The `dfast`
+  search tested its candidates with branches whenever the window spanned
+  sixteen long tables, which holds from the first byte of any stream of
+  unknown size and of any input above 1 MiB. A block now takes branches
+  only once eight tables of history (1 MiB at level 3) precede it, and
+  selects until then (`double_fast::takes_branches`). Output is unchanged.
+  Level 3 on the first 1.5 MB of Silesia's files: mozilla 2.91 ms where it
+  took 3.72 (zstd 1.6.0: 2.49), osdb 4.23 from 5.05 (3.99), samba 3.77
+  from 4.43 (3.71), dickens 6.50 from 6.78 (6.56); all 212 MB 652 ms from
+  657 (636). Streamed 64 KiB at a time: mozilla 2.42 ms from 3.26 (2.08),
+  Alice 630 us from 717 (636). Generated text (`corpus::text`, 1 MiB,
+  streamed) is 4% slower, 2.21 ms from 2.12. i9-13900K, AVX2.
 - **Level 3 and 4 are faster where one context writes many small frames.**
   After a match, the `dfast` search hints the processor at the next
   position's two candidates. A reused context keeps its tables, so a

@@ -695,19 +695,50 @@ reference's templates are:
   rebuilt at every position; in dfast it measured faster on single small
   blocks but slower on multi-block inputs (see the known gaps);
 - dfast's prefix and base-relative loops take a `BRANCHY` parameter, chosen
-  per block by `takes_branches(windowLog, hashLog)`: when the window spans
-  at least sixteen times the long table (`windowLog >= hashLog + 4`, level
-  3 above 1 MiB), a slot goes stale only if nothing overwrites it for a
-  whole window, so candidates are tested with branches
-  (`mem::matches64_branchy`, `matches32_branchy`), which then predict well;
-  otherwise (level 4, small windows) the selects above remain. This is the
-  choice ClickHouse's zstd fork makes (`useCmov = windowLog < hashLog + 4`).
-  Both forms accept the same candidates, and the strict lower limit of the
-  second long candidate at `ip + 1` is kept, so output is unchanged in
-  one-shot and streaming compression. silesia.tar at level 3 (one pinned
-  vCPU of a Ryzen 9 7950X VDS, native build, 2026-11-09): 8582M to 8085M
-  instructions per compression (zstd 1.5.7: 6489M); level 4 unchanged at
-  8413-8415M;
+  per block by `takes_branches(windowLog, hashLog, history)`: when the
+  window spans at least sixteen times the long table
+  (`windowLog >= hashLog + 4`, level 3 above 1 MiB), a slot goes stale only
+  if nothing overwrites it for a whole window, so candidates are tested
+  with branches (`mem::matches64_branchy`, `matches32_branchy`), which then
+  predict well; otherwise (level 4, small windows) the selects above
+  remain. This is the choice ClickHouse's zstd fork makes
+  (`useCmov = windowLog < hashLog + 4`). Both forms accept the same
+  candidates, and the strict lower limit of the second long candidate at
+  `ip + 1` is kept, so output is unchanged in one-shot and streaming
+  compression. silesia.tar at level 3 (one pinned vCPU of a Ryzen 9 7950X
+  VDS, native build, 2026-11-09): 8582M to 8085M instructions per
+  compression (zstd 1.5.7: 6489M); level 4 unchanged at 8413-8415M.
+
+  The window says what a block may reach, not what is there, so a block
+  also needs `history`, the prefix before it, to span eight long tables
+  (`BRANCH_HISTORY_TABLES`, 1 MiB at level 3) before it takes branches.
+  Until then many slots are empty, or left by an earlier frame, and the
+  range tests mispredict; a stream of unknown size has the level's whole
+  window from its first byte, so without this every stream took branches
+  however short. Level 3, i9-13900K, 2026-12-15, before, after and
+  zstd 1.6.0, in ms (Silesia files; pieces are a file's first bytes):
+
+  | input | before | after | reference |
+  | --- | --- | --- | --- |
+  | mozilla, 1.5 MB | 3.72 | 2.91 | 2.49 |
+  | osdb, 1.5 MB | 5.05 | 4.23 | 3.99 |
+  | samba, 1.5 MB | 4.43 | 3.77 | 3.71 |
+  | dickens, 1.5 MB | 6.78 | 6.50 | 6.56 |
+  | xml, 1.5 MB | 3.42 | 3.18 | 3.10 |
+  | mozilla, 6 MB | 14.97 | 13.94 | 13.16 |
+  | samba, 6 MB | 15.21 | 14.35 | 13.75 |
+  | dickens, 6 MB | 26.43 | 26.58 | 26.69 |
+  | all twelve files, 212 MB | 657.4 | 652.4 | 635.7 |
+  | mozilla, 1.5 MB, streamed | 3.26 | 2.42 | 2.08 |
+  | dickens, 1.5 MB, streamed | 6.83 | 6.55 | 6.70 |
+  | Alice (152 KB), streamed | 0.717 | 0.630 | 0.636 |
+
+  Streamed inputs go through a session 64 KiB at a time without a declared
+  size. Generated text is the exception: 1 MiB of `corpus::text` streamed
+  took 2.12 ms with branches and 2.21 with selects. With no minimum the
+  seven 6 MB pieces took 113.7 ms in all, with two tables 112.8, four
+  111.8, eight 111.1, twelve 111.4, and with selects alone 111.5; selects
+  alone lose the 212 MB case (667);
 - like the reference, fast and dfast prefetch the input at `ip1 + 64` and
   `ip1 + 128` whenever the step grows (`mem::prefetch_l1`, through the
   `branches` crate). The reference's per-position `ip + 256` on aarch64
@@ -832,7 +863,29 @@ reference's templates are:
   Offset matches extend backwards inside the selected slice, and matches
   starting in the external segment are counted out of line
   (`count_from_ext`, `ZSTD_count_2segments`). An external segment shorter
-  than one word never matches;
+  than one word never matches.
+
+  dfast's (`double_fast::compress_block_ext_dict_mls`,
+  `ZSTD_compressBlock_doubleFast_extDict_generic`) looks its table entries
+  up the same way: `locate` selects the external segment from
+  `dict_start_index + 1`, the first index a candidate may have
+  (`matchIndex > dictStartIndex`), or `src`, and `fast::segment_matches`
+  and `segment_matches64` compare the short and the long word there. A
+  long word needs eight bytes, so a segment shorter than that holds no
+  candidate; none can be in the tables, since a position is entered only
+  with the eight bytes that follow it. Repeat offsets keep their own
+  branch, which predicts well. A match inside the prefix counts its first
+  two words inline (`count_behind_simd`), one that starts in the external
+  segment out of line (`count_from_ext`), and the closures hold copies of
+  what they use, so nothing they capture is read back from memory in the
+  loop. A stream longer than its window spends most of its time here:
+  the buffer wraps once per window, and every block is searched this way
+  until the window has left the old segment. Streamed 64 KiB at a time,
+  level 3, first 6 MB of Silesia files, before, after and zstd 1.6.0 in
+  ms (i9-13900K, 2026-12-15): mozilla 17.2, 16.1, 13.7; osdb 22.6, 21.5,
+  19.6; samba 16.8, 16.1, 15.4; nci 9.27, 9.01, 8.62; dickens 30.2, 29.8,
+  28.6. Branch misses over twelve passes of mozilla fell from 8.0M to
+  4.6M;
 - literals go to the sequence store through `SeqStore::store_seq_from`,
   which copies a run of at most 16 bytes as one fixed chunk
   (`ZSTD_copy16`) and cuts the excess. fast's and dfast's prefix loops use
@@ -865,10 +918,10 @@ flowchart TD
     B -- yes --> W{"default (MLS, hashLog[, chainLog])?"}
     W -- yes --> CW["fast: compress_scan with constant widths (and ORIGIN when the prefix starts the window); dfast: compress_scan_widths, out of line"]
     W -- no --> CR["compress_scan with run-time widths"]
-    CW --> Y{"fast: history >= 4 << hashLog?"}
+    CW --> Y{"fast: history >= 4 << hashLog? dfast: windowLog >= hashLog + 4 and history >= 8 << hashLog?"}
     CR --> Y
     Y -- yes --> C1["BRANCHY: validity branch, then compare"]
-    Y -- "no, or dfast" --> C2["fast: offset clamped into the history, match only if unclamped; dfast: stand-in word if invalid"]
+    Y -- no --> C2["fast: offset clamped into the history, match only if unclamped; dfast: stand-in word if invalid"]
     B -- no --> D["compress_scan::<.., false, ..>: offsets from the window base, clamp or stand-in"]
     C1 --> E["probe: window load = exit test; fast: enter (read candidate, write index) for ip0 and ip1; dfast: hash slots as Cell refs"]
     C2 --> E
@@ -1167,6 +1220,16 @@ buffers are always large enough) into `EncodeError::Internal`.
 
 ## Known gaps
 
+- dfast's extDict search is a plainer port than its prefix search: no
+  compiled-in table widths, no cells for the slots it will write, no
+  hints. Streams longer than their window run mostly through it and are
+  4-17% slower than the reference at level 3 where one-shot compression
+  of the same bytes is 0-10% slower (2026-12-15, first 6 MB of Silesia
+  files, 64 KiB at a time: mozilla 16.1 ms against 13.7, osdb 21.5
+  against 19.6, samba 16.1 against 15.4, dickens 29.8 against 28.6). The
+  two take the same branch and cache misses there; the port executes a
+  third more instructions. Compiling the widths in changed its
+  instruction count by 2% and was not kept.
 - Measured 2026-11-12 (same host and lzbench build, silesia.tar, exact
   instruction counts and sampled cycles per `mzstd_compress` call): after
   the batched sequence encoder, the cursor for pre-split blocks, the
