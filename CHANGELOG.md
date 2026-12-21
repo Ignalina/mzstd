@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Lockfiles no longer pin yanked crates.** `serde`, `serde_core` and
+  `serde_derive` move from 1.0.229 to 1.0.230 and `pin-project-lite` from
+  0.2.17 to 0.2.19 in the workspace and `benchmarks/comparison`. Only
+  benchmarks and profiling use them.
+
 ## [v0.2.19](https://github.com/M-Compressors/mzstd/releases/tag/v0.2.19) - 2026-12-21
 
 - **Streaming decodes a block from the caller's input.** A session used
