@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Dependencies updated.** The workspace and fuzz lockfiles move to the
+  latest compatible releases. `branches` (0.5.1 to 0.5.2) is the only direct
+  dependency of the library that changes. The AFL package moves from `afl`
+  0.18 to 0.19, and CI installs `cargo-afl` 0.19.2 to match it. `ureq` 3.6
+  uses `aws-lc-rs` for TLS where 3.5 used `ring`, so the `hotpath-cloud`
+  profiling feature now needs a C compiler for `aws-lc-sys`.
 - **Lockfiles no longer pin yanked crates.** `serde`, `serde_core` and
   `serde_derive` move from 1.0.229 to 1.0.230 and `pin-project-lite` from
   0.2.17 to 0.2.19 in the workspace and `benchmarks/comparison`. Only

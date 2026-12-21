@@ -9,7 +9,7 @@ also replay the committed regression corpus through `cargo afl test`.
 AFL requires a C compiler and `make`. From `fuzz/afl/`:
 
 ```sh
-cargo install cargo-afl --version 0.18.2 --locked
+cargo install cargo-afl --version 0.19.2 --locked
 cargo afl config --build --force
 cargo afl build --release
 ```

@@ -6,7 +6,7 @@ publish = false
 description = "AFL++ fuzz targets for the mzstd encoder and decoder"
 
 [dependencies]
-afl = "0.18"
+afl = "0.19"
 
 [dependencies.mzstd]
 path = "../.."

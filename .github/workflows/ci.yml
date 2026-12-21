@@ -122,7 +122,7 @@ jobs:
           cache-targets: false
           prefix-key: v1-afl-no-targets
       - name: install cargo-afl
-        run: cargo install cargo-afl --version 0.18.2 --locked --force
+        run: cargo install cargo-afl --version 0.19.2 --locked --force
       - name: build AFL runtime for the active Rust toolchain
         run: cargo afl config --build --force
       - name: check
