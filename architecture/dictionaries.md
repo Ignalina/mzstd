@@ -1,16 +1,20 @@
 # Dictionaries
 
-This specification covers the shared types and the encoder; the decoder's
+This specification covers the shared types and the encoder. The decoder's
 side (parsing into `DecodeDictionary`, frame-start setup, dictionary
 history) is in [decompressor](decompressor.md#dictionaries).
 
 A dictionary is history both sides agree on before a frame starts. mzstd
-reads dictionaries in both forms zstd 1.6.0 does: raw content, and the
-Zstandard dictionary format (magic number `0xEC30A437`, a 32-bit ID, entropy
-tables, three repeat offsets, content). Compression with a dictionary is
-byte-identical to the reference's `ZSTD_CCtx_loadDictionary_advanced`
-(by copy) followed by `ZSTD_compress2` or `ZSTD_compressStream2`, for every
-level, strategy and dictionary size.
+reads dictionaries in both forms zstd 1.6.0 does:
+
+- raw content
+- the Zstandard dictionary format (magic number `0xEC30A437`, a 32-bit ID,
+  entropy tables, three repeat offsets, content)
+
+Compression with a dictionary is byte-identical to the reference's
+`ZSTD_CCtx_loadDictionary_advanced` (by copy) followed by `ZSTD_compress2` or
+`ZSTD_compressStream2`. This holds for every level, strategy and dictionary
+size.
 
 ## Modules and public types
 
@@ -31,7 +35,7 @@ graph TD
 | `DictionaryContent` | `Auto` (format by magic number), `Raw`, `Zstd` (`ZSTD_dct_*`). |
 | `DictionaryId` | A non-zero ID, as a Zstandard dictionary declares it and a frame header names it. |
 | `DictionaryError` | `NotZstdFormat`, `Corrupted`, and `Config` for an invalid encoder configuration. |
-| `DictionaryBuilder` | Borrowed bytes, a content type and an `EncoderConfig`; `build` copies and prepares. |
+| `DictionaryBuilder` | Borrowed bytes, a content type and an `EncoderConfig`. `build` copies and prepares. |
 | `PreparedDictionary` | An immutable `CDict` for one configuration: `id`, `config`, `as_bytes`, `content`, `retained_bytes`, `AsRef<Self>`. With `decompression` it also holds the decoder's `DecodeParts`, so `DictionaryRef::Prepared` decodes its frames without a second copy of the bytes. |
 | `DecodeDictionary`, `DictionaryRef` | The decoder's parsed dictionary and the borrowed view decoder entry points take (`Decode` or `Prepared`). |
 
@@ -45,16 +49,21 @@ with `std`, `writer_with_dictionary` and `reader_with_dictionary`.
 ### Ownership and size
 
 `PreparedDictionary` is a single `Box` around its private `Prepared`
-contents: the `CDict` (its byte copy, `MatchState` and `BlockState` entropy
-tables, about 7.9 KiB inline before its heap tables), the configuration, the
-dictionary key and, with `decompression`, the decoder's `DecodeParts`. The
-handle is therefore one pointer wide, and `Option<PreparedDictionary>` uses
+contents:
+
+- the `CDict` (its byte copy, `MatchState` and `BlockState` entropy tables,
+  about 7.9 KiB inline before its heap tables)
+- the configuration
+- the dictionary key
+- with `decompression`, the decoder's `DecodeParts`
+
+The handle is therefore one pointer wide, and `Option<PreparedDictionary>` uses
 the box's niche. An `EncoderSessionOwned` started without a dictionary
 carries `None` in that one word instead of reserving room for the tables
 (about 8 KiB per session in 0.2.4). Encoder entry points reach the
-tables through the crate-private `PreparedDictionary::cdict`; building a
-dictionary costs one extra allocation and every use one extra indirection
-at frame start.
+tables through the crate-private `PreparedDictionary::cdict`. Building a
+dictionary costs one extra allocation, and every use costs one extra
+indirection at frame start.
 
 ```mermaid
 classDiagram
@@ -88,9 +97,9 @@ classDiagram
 
 A prepared dictionary's tables depend on the configuration's level, explicit
 parameters, LDM switch and size hint, as the reference's local `CDict`
-depends on `requestedParams`. A compressor accepts it when its own
+depends on `requestedParams`. A compressor accepts the dictionary when its own
 configuration matches apart from the frame options (checksum, content
-size); otherwise every dictionary entry point fails with
+size). Otherwise every dictionary entry point fails with
 `EncodeError::DictionaryMismatch` before touching the engine.
 
 ## Preparing (`ZSTD_createCDict_advanced2`)
@@ -125,27 +134,30 @@ sequenceDiagram
 
 `load_c_entropy` is `ZSTD_loadCEntropy`. The offset, match length and
 literal length FSE tables are built over their whole alphabets (`MAX_OFF`,
-`MAX_ML`, `MAX_LL`), whatever the largest symbol the dictionary describes:
+`MAX_ML`, `MAX_LL`), whatever the largest symbol the dictionary describes.
 `read_ncount` leaves the counts past it zero, so an absent symbol gets the
-transform of a zero-probability symbol (`tableLog + 1` bits). The optimal
-parser seeds its first block from every symbol's cost
-([optimal parser](optimal-parser.md#statistics-from-dictionary-entropy-tables)), and zstd 1.6.0
-reads those defined costs; 1.5.7 built the length tables up to the largest
-described symbol and read whatever the rest of the table held. The repeat
-modes are unchanged: a table that leaves out a symbol the block needs is
-still `Check`, and its cost check still fails on that symbol. Repeat
-offsets must be non-zero and within the content (`ZSTD_checkDictionaryRepCodes`).
-A prepared dictionary (`tfp = CDict`) checks them again against the bytes
-its window kept: a dictionary beyond 2^24 - 2 bytes of content keeps only that
-suffix for tagged (fast and dfast) tables, and a repeat offset into the
-dropped prefix makes the dictionary `Corrupted`, as zstd 1.6.0 refuses
-to create the CDict. A context that loads the dictionary itself
-(`tfp = CCtx`) keeps up to the full index space and skips the second check.
+transform of a zero-probability symbol (`tableLog + 1` bits).
 
-`load_dictionary_content` is `ZSTD_loadDictionaryContent`: it truncates a
-huge dictionary to a suffix (index space; 2^24 for tagged tables; then what
-the tables can index), updates the window, records `loaded_dict_end`, and
-fills the strategy's tables:
+The optimal parser seeds its first block from every symbol's cost
+([optimal parser](optimal-parser.md#statistics-from-dictionary-entropy-tables)),
+and zstd 1.6.0 reads those defined costs. zstd 1.5.7 built the length tables
+up to the largest described symbol and read whatever the rest of the table held.
+The repeat modes are unchanged. A table that leaves out a symbol the block
+needs is still `Check`, and its cost check still fails on that symbol.
+
+Repeat offsets must be non-zero and within the content
+(`ZSTD_checkDictionaryRepCodes`). A prepared dictionary (`tfp = CDict`) checks
+them again against the bytes its window kept. A dictionary beyond 2^24 - 2
+bytes of content keeps only that suffix for tagged (fast and dfast) tables.
+A repeat offset into the dropped prefix makes the dictionary `Corrupted`, as
+zstd 1.6.0 refuses to create the CDict. A context that loads the dictionary
+itself (`tfp = CCtx`) keeps up to the full index space and skips the second
+check.
+
+`load_dictionary_content` is `ZSTD_loadDictionaryContent`. It truncates a
+huge dictionary to a suffix. The limits are the index space, 2^24 for tagged
+tables, and then what the tables can index. It also updates the window, records
+`loaded_dict_end`, and fills the strategy's tables:
 
 | Strategy | Dictionary tables (`tfp = CDict`) | Context load (`tfp = CCtx`) |
 | --- | --- | --- |
@@ -159,17 +171,16 @@ Tagged entries hold the index above an 8-bit hash tag
 reading the dictionary.
 
 The entropy section is read by straight ports of `FSE_readNCount`,
-`HUF_readStats` (with its FSE weight decoder) and `HUF_readCTable`,
-checked against the reference's functions on mutated descriptions, so a
+`HUF_readStats` (with its FSE weight decoder) and `HUF_readCTable`. These ports
+are checked against the reference's functions on mutated descriptions, so a
 malformed dictionary is rejected exactly when the reference rejects it.
 
 ## Beginning a frame
 
 An empty dictionary is no dictionary, whatever its content type
-(`ZSTD_CCtx_loadDictionary_advanced` with size zero clears it): the frame is
-begun as without one. Dictionaries of 1 to 7
-bytes still select the dictionary's parameters, as the reference's do, but
-load nothing.
+(`ZSTD_CCtx_loadDictionary_advanced` with size zero clears it). The frame is
+begun as if there were none. Dictionaries of 1 to 7 bytes still select the
+dictionary's parameters, as the reference's do, but load nothing.
 
 ```mermaid
 flowchart TD
@@ -186,7 +197,7 @@ flowchart TD
 ```
 
 The cutoffs are `attachDictSizeCutoffs`: 8 KiB for fast, btultra and
-btultra2, 16 KiB for dfast, 32 KiB otherwise; a stream of unknown size
+btultra2, 16 KiB for dfast, 32 KiB otherwise. A stream of unknown size
 always attaches. `AttachPref` (`ZSTD_c_forceAttachDict`) is internal: the
 public API always uses the default, and tests force each path to compare it
 with the reference.
@@ -202,7 +213,7 @@ The dictionary's bytes are a window segment of their own
 a frame, so a session that borrows or owns a dictionary passes it on each
 step:
 
-- attach: the context's window holds only input; `BlockInput::dms` carries
+- attach: the context's window holds only input. `BlockInput::dms` carries
   the dictionary's `MatchState` and a view of its content in the
   dictionary's own indices. The finders translate between the two index
   spaces as the reference does.
@@ -210,11 +221,16 @@ step:
   input turns it into the extDict and the extDict finders read it.
 
 Before each block, `check_dict_validity` (`ZSTD_checkDictValidity`) and
-`enforce_max_dist` drop an attached or loaded dictionary once the window
-has moved past it or the window stopped being contiguous with it (a stream's
-ring buffer wrapping); overflow correction drops it too. `select_block_compressor`
-then picks the dictMatchState variant only while the dictionary is
-attached and the window has no extDict (`ZSTD_matchState_dictMode`).
+`enforce_max_dist` drop an attached or loaded dictionary once one of these is
+true:
+
+- The window has moved past the dictionary.
+- The window stopped being contiguous with the dictionary (a stream's ring
+  buffer wrapping).
+
+Overflow correction drops the dictionary too. `select_block_compressor` then
+picks the dictMatchState variant only while the dictionary is attached and the
+window has no extDict (`ZSTD_matchState_dictMode`).
 
 The frame header names the dictionary's ID in 1, 2 or 4 bytes.
 
@@ -227,26 +243,29 @@ The frame header names the dictionary's ID in 1, 2 or 4 bytes.
   (`Engine::load_prefix` is the prefix mechanism, used by the parallel
   compressor for most strategies' overlaps.)
 - Dictionaries are not available to the parallel compressor or the C ABI.
-- Speed against zstd 1.5.7 (`benches/dictionary.rs`, 64 KiB trained
-  dictionary, i7-13700KF, one core, 2026-10-15): 0.85-0.91x its time at
-  levels 16 and 19 on 100 and 1000 records, 1.09-1.19x at levels 1-9, and
-  1.20-1.29x for one 107-byte record, where per-frame work dominates (the
-  fast dictMatchState kernel executes about 1.6x the reference's
-  instructions on it).
-- A prepared dictionary serves one configuration; another configuration
-  needs its own (`EncodeError::DictionaryMismatch` otherwise), unless it was
-  built with `DictionaryBuilder::with_level_parameters`: that is the
-  `ZSTD_createCDict_advanced` + `ZSTD_CCtx_refCDict` route, which any
-  compressor accepts and which replaces the compressor's level with the
-  default one ([OpenZL integration](openzl-integration.md#dictionaries-refcdict-versus-loaddictionary)).
+- Speed is measured against zstd 1.5.7 (`benches/dictionary.rs`, 64 KiB trained
+  dictionary, i7-13700KF, one core, 2026-10-15), as a multiple of its time:
+  - 0.85-0.91x at levels 16 and 19 on 100 and 1000 records.
+  - 1.09-1.19x at levels 1-9.
+  - 1.20-1.29x for one 107-byte record, where per-frame work dominates. The
+    fast dictMatchState kernel executes about 1.6x the reference's
+    instructions on it.
+- A prepared dictionary serves one configuration, and another configuration
+  needs its own (`EncodeError::DictionaryMismatch` otherwise). The exception is
+  a dictionary built with `DictionaryBuilder::with_level_parameters`. That is
+  the `ZSTD_createCDict_advanced` + `ZSTD_CCtx_refCDict` route. Any compressor
+  accepts such a dictionary, and the dictionary replaces the compressor's level
+  with the default one
+  ([OpenZL integration](openzl-integration.md#dictionaries-refcdict-versus-loaddictionary)).
 - The optimal parser's seeding reads `FSE_getMaxNbBits` for every literal
   and match length symbol. Past a dictionary table's largest symbol the
   reference reads uninitialized workspace, so its own frames then depend on
-  what the heap held before (an AFL campaign found such a dictionary: the
-  reference's frame changed in 20 of 20 runs after other compressions),
-  while mzstd reads the zeros of a fresh table and is deterministic. Byte
-  identity therefore holds only for dictionaries whose literal and match
-  length tables describe every symbol, which `ZDICT` training produces; the
+  what the heap held before. An AFL campaign found such a dictionary: the
+  reference's frame changed in 20 of 20 runs after other compressions. mzstd
+  instead reads the zeros of a fresh table and is deterministic.
+
+  Byte identity therefore holds only for dictionaries whose literal and match
+  length tables describe every symbol, which `ZDICT` training produces. The
   `compress_dictionary` target checks identity only for those
   ([optimal parser](optimal-parser.md#known-gaps)).
 
@@ -254,14 +273,18 @@ The frame header names the dictionary's ID in 1, 2 or 4 bytes.
 
 `compressor::core::dict_tests` and the finder modules' tests compare frames
 with `ZSTD_CCtx_loadDictionary_advanced` + `ZSTD_compress2` /
-`ZSTD_compressStream2` for every level and strategy, every attach
-preference (forced through `ZSTD_c_forceAttachDict`), trained and raw
-dictionaries, tiny, multi-block and streamed inputs, LDM, every backend and
-the overflow-correction build; `entropy::read` is checked against
-`FSE_readNCount` and `HUF_readCTable` on mutated descriptions;
-`tests/compressor_dictionary.rs` covers the public API, mismatch errors and
-dictionaries the reference rejects; the `compress_dictionary` AFL target
-compares one-shot and streamed frames and dictionary acceptance with the
-reference and decodes with both decoders.
-- Training dictionaries (`ZDICT_*`) is out of scope; tests train with the
+`ZSTD_compressStream2`. They cover:
+
+- every level and strategy
+- every attach preference (forced through `ZSTD_c_forceAttachDict`)
+- trained and raw dictionaries
+- tiny, multi-block and streamed inputs
+- LDM, every backend and the overflow-correction build
+
+`entropy::read` is checked against `FSE_readNCount` and `HUF_readCTable` on
+mutated descriptions. `tests/compressor_dictionary.rs` covers the public API,
+mismatch errors and dictionaries the reference rejects. The
+`compress_dictionary` AFL target compares one-shot and streamed frames and
+dictionary acceptance with the reference, and decodes with both decoders.
+- Training dictionaries (`ZDICT_*`) is out of scope. Tests train with the
   reference through `zstd-ffi`.

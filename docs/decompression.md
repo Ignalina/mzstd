@@ -2,14 +2,15 @@
 
 `Decompressor` owns reusable state. `decompress` returns a Vec,
 `decompress_into` appends a result, and `decompress_to_slice` writes into caller
-storage. Sessions report consumed/produced counts; `reader` and `writer` adapt
-synchronous I/O. Construction is infallible: `Decompressor::new(config)`.
+storage. Sessions report consumed/produced counts. `reader` and `writer` adapt
+synchronous I/O. The constructor, `Decompressor::new(config)`, cannot fail.
 
 ## Set limits for untrusted input
 
-The default accepts concatenated Zstandard frames and skips skippable frames.
-Content checksums are always verified. The default window limit is 128 MiB;
-input and output byte budgets are unlimited. Set limits for your application:
+By default, the decoder accepts concatenated Zstandard frames and skips skippable
+frames. It always verifies content checksums. The default window limit is 128 MiB,
+and the input and output byte budgets are unlimited. Set limits for your
+application:
 
 ```rust
 use mzstd::{DecodeLimits, DecoderConfig, Decompressor};
@@ -28,13 +29,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The window log accepts 10–31, as the reference's streaming
 `ZSTD_d_windowLogMax` does. `DecodeLimits::with_unbounded_window()` accepts
-every window a frame can declare (up to 3.75 GiB), as the reference's
-one-shot `ZSTD_decompress` does; use it only where the output buffer, not
-the frame, bounds memory. Input/output budgets count the whole operation,
-including concatenated frames; they are not process-memory ceilings.
+every window that a frame can declare (up to 3.75 GiB), as the reference's
+one-shot `ZSTD_decompress` does. Use it only where the output buffer, not
+the frame, bounds memory.
+
+Input/output budgets count the whole operation, including concatenated frames.
+They are not process-memory ceilings.
+
 `FrameMode::Single` stops a session after one Zstandard or skippable frame.
 One-shot decoding rejects trailing bytes in that mode. `FrameHeaderInfo` inspects
-headers without decoding the payload. See [decoder mechanics](../architecture/decompressor.md).
+headers and does not decode the payload. See
+[decoder mechanics](../architecture/decompressor.md).
 
 ## Where to go next
 

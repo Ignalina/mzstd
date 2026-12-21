@@ -3,7 +3,8 @@
 The public compression layer: configuration, the `Compressor` owner, one-shot
 calls, incremental sessions, `std::io` adapters, errors and memory retention.
 Everything here is a thin shell over the private engine described in
-[encoder core](encoder-core.md); the bytes it produces are decided there.
+[encoder core](encoder-core.md). That engine decides the bytes this layer
+produces.
 
 ## Modules and ownership
 
@@ -29,13 +30,13 @@ graph TD
 | Module | Owns |
 | --- | --- |
 | `config` | `Level`, `Strategy`, `Switch`, `DictionaryAttach`, `CompressionParams` (including `for_level`, `ZSTD_getCParams`), `LdmParams`, `LongDistanceMatching`, `EncoderConfig`, `Parameter`, `ConfigError`, `SizeOverflow`, and validation against the reference's bounds. |
-| `parameter` | `CParameter`: a `(ZSTD_cParameter, value)` pair validated as `ZSTD_CCtx_setParameter` does, applied with `EncoderConfig::with_parameter`; see [OpenZL integration](openzl-integration.md#parameters-by-id). |
+| `parameter` | `CParameter`: a `(ZSTD_cParameter, value)` pair validated as `ZSTD_CCtx_setParameter` does, applied with `EncoderConfig::with_parameter`. See [OpenZL integration](openzl-integration.md#parameters-by-id). |
 | `internal` | `requested_params`: the single translation from `EncoderConfig` to the core's `RequestedParams` (the reference's `ZSTD_CCtx_params`). |
-| `dictionary` | `DictionaryBuilder`, `PreparedDictionary` (re-exported from `mzstd::dictionary`); see [dictionaries](dictionaries.md). |
+| `dictionary` | `DictionaryBuilder`, `PreparedDictionary` (re-exported from `mzstd::dictionary`). See [dictionaries](dictionaries.md). |
 | `encoder` | `Compressor`, `CompressorBuilder` (`with_retention`, `with_backend`), one-shot calls (with and without a dictionary), `start`/`into_session` and their `_with_dictionary` forms, retention. The backend (default: the detected SIMD level) is stored in the `Engine` for the match finders. |
-| `session` | `EncoderSession` (optionally borrowing a dictionary), `EncoderSessionOwned<D = PreparedDictionary>` (optionally owning one; `into_parts`), `StreamConfig`, `InputSize`, `Operation`, `EncoderStatus`, `Progress`. |
+| `session` | `EncoderSession` (optionally borrowing a dictionary), `EncoderSessionOwned<D = PreparedDictionary>` (optionally owning one, with `into_parts`), `StreamConfig`, `InputSize`, `Operation`, `EncoderStatus`, `Progress`. |
 | `error` | `EncodeError` and the mapping from the core's private `CoreError`. |
-| `io` | `EncoderReader`, `EncoderWriter`, `EncoderReaderParts` (re-exported from `mzstd::io`). `EncoderReader::into_parts` returns the source with the bytes read from it that the session had not accepted; `ParallelEncoderReader::into_parts` returns the same type. |
+| `io` | `EncoderReader`, `EncoderWriter`, `EncoderReaderParts` (re-exported from `mzstd::io`). `EncoderReader::into_parts` returns the source with the bytes read from it that the session had not accepted. `ParallelEncoderReader::into_parts` returns the same type. |
 | `parallel` | See [parallel compression](parallel-compression.md). |
 
 `Compressor` owns a boxed `core::cctx::Engine` (match state, entropy tables,
@@ -103,16 +104,18 @@ classDiagram
 ```
 
 `EncoderConfig::default()` is level 3 with content size on and checksum off,
-like the reference's defaults; `Compressor::default()` uses it without
-validation because it has no explicit parameter. Explicit parameters are
-`Option`s: `None` keeps the level's value, exactly as an unset
-`ZSTD_c_*` parameter does. Every numeric `with_*` setter of
+like the reference's defaults. `Compressor::default()` uses it without
+validation because it has no explicit parameter.
+
+Explicit parameters are `Option`s: `None` keeps the level's value, exactly as
+an unset `ZSTD_c_*` parameter does. Every numeric `with_*` setter of
 `CompressionParams` and `LdmParams` stores `0` as `None`, as
-`ZSTD_CCtx_setParameter(.., 0)` resets a parameter to its default, so the
-last value given wins and a caller can apply a list of zstd-style parameters
-directly, one setter call each; `CParameter` does the same for numeric
-`ZSTD_cParameter` IDs, with the reference's validation. Lowering maps `None` to `0`, which the core
-already treated as "derive from the level", so frames are unchanged.
+`ZSTD_CCtx_setParameter(.., 0)` resets a parameter to its default. The last
+value given therefore wins, and a caller can apply a list of zstd-style
+parameters directly, one setter call each. `CParameter` does the same for
+numeric `ZSTD_cParameter` IDs, with the reference's validation. Lowering maps
+`None` to `0`, which the core already treated as "derive from the level", so
+frames are unchanged.
 
 ## One-shot compression
 
@@ -133,26 +136,30 @@ sequenceDiagram
 ```
 
 The slice entry points use `core::compress_once_into`, which is
-`ZSTD_compress2` with a stable input: the input is a segment of its own
-(`Segment::Input(id)`, with a fresh id per call), so the engine matches
-directly in caller memory and never copies it. `compress_to_uninit` runs the
-same pipeline through `core::compress_once_uninit`, which writes into the
-caller's `MaybeUninit` memory via `core::output::UninitOutput`: the
-destination is zeroed just ahead of each block instead of being copied from
-a temporary buffer (see [encoder core](encoder-core.md#destinations)). It
-succeeds, fails and writes exactly as `compress_to_slice`.
+`ZSTD_compress2` with a stable input. The input is a segment of its own
+(`Segment::Input(id)`, with a fresh id per call). The engine therefore matches
+directly in caller memory and never copies it.
 
-`compress` and `compress_into` use `core::compress_once_append`: they reserve
-`compressBound` capacity, but for inputs larger than 128 KiB initialize only
-the frame header and the room required by each next block. The shared engine
-pipeline writes through `core::output::VecOutput`, reusing the initialized
-tail between blocks. Highly compressible frames therefore avoid zeroing a
-destination as large as their input. Inputs up to 128 KiB keep the slice path.
+`compress_to_uninit` runs the same pipeline through
+`core::compress_once_uninit`, which writes into the caller's `MaybeUninit`
+memory via `core::output::UninitOutput`. The destination is zeroed just ahead
+of each block instead of being copied from a temporary buffer. See
+[encoder core](encoder-core.md#destinations). `compress_to_uninit` succeeds,
+fails and writes exactly as `compress_to_slice`.
+
+`compress` and `compress_into` use `core::compress_once_append`. They reserve
+`compressBound` capacity. For inputs larger than 128 KiB, however, they
+initialize only the frame header and the room required by each next block. The
+shared engine pipeline writes through `core::output::VecOutput`, reusing the
+initialized tail between blocks. Highly compressible frames therefore avoid
+zeroing a destination as large as their input. Inputs up to 128 KiB keep the
+slice path.
+
 `compress_into` preserves the existing prefix and rolls the vector back on
 failure. Returned capacity and retention policy are unchanged.
 
 A destination smaller than the frame fails with `OutputTooSmall` exactly when
-`ZSTD_compress2` fails with `dstSize_tooSmall`; the reference needs room for
+`ZSTD_compress2` fails with `dstSize_tooSmall`. The reference needs room for
 the largest frame header and some slack, so an output exactly as long as the
 frame may be refused. The `output_capacity` fuzz target checks this.
 
@@ -175,26 +182,29 @@ stateDiagram-v2
     Failed --> Open: reinit (owned session)
 ```
 
-- `InputSize::Exact(n)` pledges the size (`ZSTD_CCtx_setPledgedSrcSize`):
-  it is written in the header and a mismatch fails with
+- `InputSize::Exact(n)` pledges the size (`ZSTD_CCtx_setPledgedSrcSize`).
+  The size is written in the header and a mismatch fails with
   `InputSizeMismatch`. `InputSize::Unknown` leaves the header without a
   content size unless the whole input arrives with the first `End`, as in the
   reference.
-- A first call that is already `End` deviates from the reference on
-  purpose. `ZSTD_compressStream2` replaces the pledged size with that call's
-  input length and writes a frame for it; the session instead fails with
+- A first call that is already `End` deviates from the reference on purpose.
+  `ZSTD_compressStream2` replaces the pledged size with that call's input
+  length and writes a frame for it. The session instead fails with
   `InputSizeMismatch` before touching the stream, as it does for every later
-  mismatch, so a truncated or overlong input never produces a frame. The
-  check lives in `session::Core`; the core stream remains a faithful port.
-  When the length matches, the bytes are the reference's.
-- `process_uninit` is `process` over a `[MaybeUninit<u8>]` destination: the
-  same generic `Core::process` and `Stream::compress`, with blocks written
-  straight to the caller zeroed just ahead and buffered output copied in.
-  Bytes, counts, statuses and errors equal `process`, and the two may be
-  mixed on one frame; nothing is allocated per call. Past `produced` the
-  output may hold zeros or the engine's scratch bytes (a block it replaced
-  with a raw or RLE block, for instance), exactly as a slice would; only
-  the reported prefix is meaningful.
+  mismatch. A truncated or overlong input therefore never produces a frame.
+  The check lives in `session::Core`, and the core stream remains a faithful
+  port. When the length matches, the bytes are the reference's.
+- `process_uninit` is `process` over a `[MaybeUninit<u8>]` destination. It is
+  the same generic `Core::process` and `Stream::compress`. Blocks are written
+  straight to the caller's memory, which is zeroed just ahead, and buffered
+  output is copied in.
+  Bytes, counts, statuses and errors equal those of `process`, and the two
+  calls may be mixed on one frame. Nothing is allocated per call.
+
+  Past `produced` the output may hold zeros or the engine's scratch bytes,
+  exactly as a slice would. An example of scratch bytes is a block that the
+  engine replaced with a raw or RLE block. Only the reported prefix is
+  meaningful.
 
 ```mermaid
 flowchart TD
@@ -208,8 +218,8 @@ flowchart TD
     Stream -- step --> Status[NeedsInput / NeedsOutput / Finished]
 ```
 - `flush` and `finish` are `process` with `Flush` and `End`.
-- Dropping a session mid-frame leaves the compressor reusable: the next
-  `start` resets the stream state.
+- Dropping a session mid-frame leaves the compressor reusable, because the
+  next `start` resets the stream state.
 
 `EncoderStatus` reports `NeedsInput`, `NeedsOutput` (internal output is still
 pending) or `Finished`. `Progress` carries the bytes consumed and produced by
@@ -217,25 +227,32 @@ the call.
 
 ## I/O adapters (`std`)
 
-`EncoderWriter` wraps a `Write` sink: `write` feeds `Continue`, `flush` feeds
-`Flush` and drains, and `finish`/`try_finish` feed `End`, returning the sink.
+`EncoderWriter` wraps a `Write` sink:
+
+- `write` feeds `Continue`.
+- `flush` feeds `Flush` and drains.
+- `finish`/`try_finish` feed `End`, returning the sink.
+
 `finish` reports a failure as `FinishError`, which keeps the writer so the
-caller can retry or recover the sink. Compressed bytes stay in the
-writer's buffer until the sink takes them. A `write` whose input the
-session has taken returns that count even when delivering the output then
-fails (`drain_accepted`), so the caller never offers those bytes again;
-the next `write`, `flush` or `finish` delivers the pending bytes first and
-reports the failure if it persists. A failure before any input is taken
-is returned as the error. `EncoderReader` wraps a `Read` source
-and yields the compressed frame; it drives the session with `End` once the
-source is exhausted. Both use internal buffers of one block.
+caller can retry or recover the sink. Compressed bytes stay in the writer's
+buffer until the sink takes them. A `write` whose input the session has taken
+returns that count even when delivering the output then fails
+(`drain_accepted`), so the caller never offers those bytes again. The next
+`write`, `flush` or `finish` delivers the pending bytes first and reports the
+failure if it persists. A failure before any input is taken is returned as the
+error.
+
+`EncoderReader` wraps a `Read` source and yields the compressed frame. It
+drives the session with `End` once the source is exhausted. Both adapters use
+internal buffers of one block.
+
 `EncoderWriter` pulls compressed bytes into an owned buffer of
 `ZSTD_CStreamOutSize` bytes (a full block's compress bound plus a block
-header and a checksum). A session writes a block straight into the
-caller's output whenever the room left there holds the block's bound, so
-every full block lands in the writer's buffer without passing through the
-session's internal output buffer; only a frame's end or a partly drained
-buffer falls back to it and the Flush stage. With 128 KiB, a few hundred
+header and a checksum). A session writes a block straight into the caller's
+output whenever the room left there holds the block's bound. Every full block
+therefore lands in the writer's buffer without passing through the session's
+internal output buffer. Only a frame's end or a partly drained buffer falls
+back to that internal buffer and the Flush stage. With 128 KiB, a few hundred
 bytes short of the bound, every block took that detour and its copy.
 
 ## Errors
@@ -254,15 +271,15 @@ flowchart LR
 
 `ConfigError::OutOfRange` names the `Parameter`, the value and its bounds.
 `EncodeError::Internal` stands for a core failure that valid input cannot
-produce; it exists so such a bug is an error rather than a panic.
+produce. It exists so such a bug is an error rather than a panic.
 `EncodeError::Bound` reports a `compressBound` overflow for inputs near
 `usize::MAX`. `EncodeError::DictionaryMismatch` reports a dictionary
-prepared for another configuration (frame options aside); it is checked
+prepared for another configuration (frame options aside). It is checked
 before the engine is touched.
 
 ## Retention
 
-`RetentionPolicy::Aggressive` keeps every table and buffer between frames,
+`RetentionPolicy::Aggressive` keeps every table and buffer between frames.
 `Bounded(n)` releases them when they exceed `n` bytes, and `ReleaseAll`
 releases them after each operation. `trim` applies a policy once.
 `retained_bytes` sums the engine's tables and the stream buffers. Reuse never
@@ -275,16 +292,17 @@ changes output: a reused engine's frames equal a fresh one's (checked by
   `targetCBlockSize` is implemented, see
   [target compressed block size](target-block-size.md).
 - Magicless frames (`EncoderConfig::with_format`) are written by
-  `Compressor` only; the parallel and framed compressors refuse them.
+  `Compressor` only. The parallel and framed compressors refuse them.
 - The stable-buffer streaming modes (`ZSTD_c_stableInBuffer`,
-  `ZSTD_c_stableOutBuffer`) are accepted by `CParameter` and ignored; sessions
+  `ZSTD_c_stableOutBuffer`) are accepted by `CParameter` and ignored. Sessions
   always behave as the reference's buffered mode.
-- Streaming at the fast levels trails zstd on the `stream/mixed-4MiB`
-  bench (level 1: 7.4 ms against 6.1 ms on the i7-13700KF before the
-  branch-free segment select, about 2% less since) because of the extDict
-  fast finder, which most blocks use once the stream buffer wraps: it
-  executes about 1.6x the reference's instructions (73.5M against about
-  45M per 4 MiB stream; stack spills and bounds checks in its search loop)
-  and mispredicts 136K branches against 95K. The session, window and
-  output layers cost under 0.02M instructions per 4 MiB call, at parity
-  with the reference.
+- Streaming at the fast levels trails zstd on the `stream/mixed-4MiB` bench.
+  At level 1 on the i7-13700KF it took 7.4 ms against 6.1 ms before the
+  branch-free segment select, and about 2% less since.
+
+  The cause is the extDict fast finder, which most blocks use once the stream
+  buffer wraps. This finder executes about 1.6x the reference's instructions
+  (73.5M against about 45M per 4 MiB stream). Its search loop has stack spills
+  and bounds checks. It also mispredicts 136K branches against 95K. The
+  session, window and output layers cost under 0.02M instructions per 4 MiB
+  call, at parity with the reference.

@@ -1,7 +1,7 @@
 # Zstandard compression and decompression in safe Rust
 
 <div class="landing">
-<p class="lede">mzstd is a port of the zstd 1.6.0 encoder that writes the same bytes, plus an independent Rust decoder. Reuse working memory between payloads, plug into <code>Read</code> and <code>Write</code>, drive either codec with your own buffers, and schedule parallel compression on your own threads.</p>
+<p class="lede">mzstd is a port of the zstd 1.6.0 encoder that writes the same bytes, plus an independent Rust decoder. Reuse working memory between payloads and connect to <code>Read</code> and <code>Write</code>. Drive either codec with your own buffers, and schedule parallel compression on your own threads.</p>
 <div class="actions">
 <a class="primary" href="getting-started.md">Get started</a>
 <a href="README.md">Choose your API</a>
@@ -30,13 +30,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Requires Rust **1.89 or later**. [Getting started](getting-started.md) continues
-from here with memory reuse, streaming and feature selection.
+mzstd requires Rust **1.89 or later**. [Getting started](getting-started.md)
+continues with memory reuse, streaming and feature selection.
 
 ## Pick a level
 
-The level trades speed for size; the default is **3**. Each bar is the
-compressed size of the 211 MB Silesia corpus against its original size.
+A higher level gives a smaller size at a lower speed. The default is **3**. Each
+bar is the compressed size of the 211 MB Silesia corpus against its original size.
 
 <div class="ladder">
 <table>
@@ -57,7 +57,7 @@ compressed size of the 211 MB Silesia corpus against its original size.
 <p class="note">mzstd 0.2.14 in lzbench 2.4.1 on one thread of an AMD Ryzen 9 7950X VDS, fastest of three rounds. Your data and machine will differ.</p>
 
 See the [lzbench run](benchmarks/lzbench-2026-11-12.md) for the command and raw
-output, and [benchmark results](benchmarks/README.md) for every measured level
+output. [Benchmark results](benchmarks/README.md) shows every measured level
 against zstd 1.5.7, including the cases where mzstd is slower.
 
 ## Find your path
@@ -79,14 +79,14 @@ against zstd 1.5.7, including the cases where mzstd is slower.
 - **Byte-identical encoder.** For the same input and parameters, serial
   compression writes exactly the bytes of zstd 1.6.0. See
   [what is claimed and how it is checked](correctness.md).
-- **Safe implementation, not a C wrapper.** Production code forbids `unsafe`;
-  SIMD goes through `fearless_simd`. The reference C library is only a test
-  and benchmark oracle.
-- **No hidden I/O or threads.** Sessions touch only the buffers you pass in,
-  and parallel compression hands tasks to your scheduler. The library does not
+- **Safe implementation, not a C wrapper.** Production code forbids `unsafe`.
+  SIMD code uses `fearless_simd`. The reference C library is only a test and
+  benchmark oracle.
+- **No hidden I/O or threads.** Sessions use only the buffers that you supply,
+  and parallel compression gives tasks to your scheduler. The library does not
   create a thread pool.
 - **Reusable state.** A codec keeps its workspace between payloads, under a
-  [retention policy](memory.md#reusing-memory) you choose.
+  [retention policy](memory.md#reusing-memory) that you choose.
 
-Framing requires the opt-in `framed` feature; its API may change in a patch
+Framing requires the opt-in `framed` feature. Its API may change in a patch
 release.

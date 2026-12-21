@@ -68,12 +68,12 @@ def level_page(rows, level, environment, links, main=None):
              "[Decoder overview](README.md) · [Benchmark index](../README.md)", "",
              f"Recorded run: **{environment['baseline']}** ({environment['date']}).",
              f"[CSV]({links[0]}) · [Environment]({links[1]}) · [Methodology and limits]({links[2]}).", "",
-             "Level belongs to the C encoder that prepared the frame; decoders have no level setting.",
+             "The level belongs to the C encoder that prepared the frame. Decoders have no level setting.",
              "Both decoders restore the same bytes.", "",
              f"## Median speed across {len(CORPORA)} datasets", "",
-             "Median of per-dataset C mean time / decoder mean time ratios, with equal weight.",
-             "Higher is faster; 1× matches C. No confidence interval",
-             "is inferred for this across-dataset median.", "",
+             "Each value is the median of per-dataset C mean time / decoder mean time ratios, with equal weight.",
+             "Higher is faster, and 1× matches C. This across-dataset median has no",
+             "inferred confidence interval.", "",
              "| Decoder | Median speed / C |", "| --- | ---: |"]
     for decoder, value in medians(rows, level, main).items():
         lines.append(f"| {SERIES[decoder][0]} | {value['speed']:.3f}× |")
@@ -81,17 +81,17 @@ def level_page(rows, level, environment, links, main=None):
         lines += ["", main_note(environment)]
     lines += ["", f"![Decompression by dataset at source level {level}](charts/l{level}.svg)", "",
               "Datasets are ranked by mzstd speed relative to C, highest first.",
-              "Throughput counts restored bytes; empty input has latency only. Whiskers and intervals",
-              "describe sampling uncertainty, not all host variation. Cold APIs include allocation",
-              "and disposal. C reads the frame's content size and decodes into a buffer of exactly",
-              "that size; mzstd returns its own vector.", ""]
+              "Throughput counts restored bytes. Empty input has latency only. Whiskers and intervals",
+              "describe sampling uncertainty, not all host variation.", "",
+              "Cold APIs include allocation and disposal. C reads the frame's content size and decodes",
+              "into a buffer of exactly that size. mzstd returns its own vector.", ""]
     for corpus in dataset_order(rows, level):
         group = cases(rows, level, corpus)
         length, compressed = group[0]["input_bytes"], group[0]["compressed_bytes"]
         fraction = f"{compressed / length:.3%}" if length else "undefined"
         reference = next(r["mean_ns"] for r in group if r["implementation"] == "c-zstd")
         lines += [f"## {corpus}", "", CORPORA[corpus], "",
-                  f"**{compressed:,} compressed → {length:,} restored bytes; compressed / original: {fraction}.**", "",
+                  f"**{compressed:,} compressed → {length:,} restored bytes, compressed / original: {fraction}.**", "",
                   "| Decoder | Mean µs | 95% mean interval µs | Decoded MiB/s | Speed / C |",
                   "| --- | ---: | ---: | ---: | ---: |"]
         for row in group:
@@ -127,7 +127,7 @@ def generate(rows, environment, output, sources, main=None):
              f"[CSV]({links[0]}) · [Environment]({links[1]}) · [Methodology and limits]({links[2]}).", "",
              "![Median decompression speed relative to C](charts/overview.svg)", "",
              f"Each value is the median of C mean time / decoder mean time across all {len(CORPORA)} datasets,",
-             "equally weighted. Higher is faster; 1× matches C.",
+             "equally weighted. Higher is faster, and 1× matches C.",
              "Levels are ordered by mzstd median speed / C. Medians do not imply statistical significance.", "",
              "Both decoders restore identical C-written frames. The level is an encoder setting,",
              "not a decoder setting. Compressed sizes and ratios are properties of those shared inputs,",
@@ -138,7 +138,7 @@ def generate(rows, environment, output, sources, main=None):
     for level in level_order(rows):
         values = medians(rows, level, main)
         lines.append(f"| [{level}](l{level}.md) | " + " | ".join(f"{v['speed']:.3f}×" for v in values.values()) + " |")
-    lines += ["", "Open a source level for all datasets, compressed/restored byte counts,",
+    lines += ["", "Each source level page gives all datasets, compressed/restored byte counts,",
               "mean latency, confidence bounds and throughput. Measurements include cold construction,",
               "allocation, decoding and disposal. C receives the frame's declared output capacity.",
               "See the linked methodology for reproducible commands and the limits of this single-host comparison.", ""]

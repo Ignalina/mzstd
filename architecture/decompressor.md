@@ -1,21 +1,25 @@
 # Decompressor
 
-The `decompression` feature enables the public `decompressor` module: a
-safe-Rust Zstandard (RFC 8878) decoder with one-shot, incremental and
-`std::io` APIs, with or without a dictionary. The public module owns
-configuration, decoder ownership, sessions, typed errors and the I/O
-adapters; `crate::dictionary` owns the public dictionary types; the private
-`decompressor::core` owns parsing and regeneration. The decoder needs only
-`alloc`; the `io` adapters and the `std::io::Error` conversion exist unless
-`no_std` is enabled. There is no `unsafe` code. Compressed blocks run
-`fearless_simd` kernels on the `Backend` chosen when the decoder is built;
-the fast paths are described in [decoder fast paths](decoder-performance.md).
+The `decompression` feature enables the public `decompressor` module. This
+module is a safe-Rust Zstandard (RFC 8878) decoder with one-shot, incremental
+and `std::io` APIs, with or without a dictionary. Ownership is as follows:
+
+- The public module owns configuration, decoder ownership, sessions, typed
+  errors and the I/O adapters.
+- `crate::dictionary` owns the public dictionary types.
+- The private `decompressor::core` owns parsing and regeneration.
+
+The decoder needs only `alloc`. The `io` adapters and the `std::io::Error`
+conversion exist unless `no_std` is enabled. There is no `unsafe` code.
+Compressed blocks run `fearless_simd` kernels on the `Backend` chosen when the
+decoder is built. [Decoder fast paths](decoder-performance.md) describes the
+fast paths.
 
 The reference this decoder is checked against is zstd 1.6.0, vendored in
-`zstd-ffi/vendor/zstd`; the format text is
+`zstd-ffi/vendor/zstd`. The format text is
 [`zstd_compression_format.md`](../zstd-ffi/vendor/zstd/doc/zstd_compression_format.md).
-How it is verified is described in
-[decoder verification](decoder-verification.md).
+[Decoder verification](decoder-verification.md) describes how the decoder is
+verified.
 
 ## Module map
 
@@ -56,11 +60,11 @@ graph TD
     Core2[core modules] -.-> Format[shared::format wire constants]
 ```
 
-`shared::format` (wire constants, length-code extra bits, predefined
-distributions, `highbit32`) and `shared::xxhash` are shared with the
-encoder; everything else is decoder-private. Length-code baselines are
-derived at compile time from the shared extra-bit tables
-(`sequences::baselines`).
+The decoder shares two modules with the encoder: `shared::format` and
+`shared::xxhash`. `shared::format` holds the wire constants, the length-code
+extra bits, the predefined distributions and `highbit32`. Everything else is
+decoder-private. Length-code baselines are derived at compile time from the
+shared extra-bit tables (`sequences::baselines`).
 
 ## Public API
 
@@ -156,59 +160,70 @@ classDiagram
 
 - **Construction.** `Decompressor::new`, `Default`, `From<DecoderConfig>`
   and `Decompressor::builder(config).with_retention(..).with_backend(..).build()`
-  are infallible (the backend defaults to the best detected level): every configuration value is validated where it is built
-  (`DecodeLimits::with_max_window_log` returns `DecodeConfigError`).
-  Nothing is allocated until the first decode.
+  are infallible. The backend defaults to the best detected level. These
+  constructors can be infallible because every configuration value is validated
+  where it is built (`DecodeLimits::with_max_window_log` returns
+  `DecodeConfigError`). Nothing is allocated until the first decode.
 - **`DecoderConfig`** is a `Copy` value with `DEFAULT`, `Default` and
   `From<DecodeLimits>` / `From<FrameMode>`.
   - `FrameMode::Concatenated` (default) decodes every frame until the input
-    ends, as `ZSTD_decompress` does; at least one frame (Zstandard or
+    ends, as `ZSTD_decompress` does. At least one frame (Zstandard or
     skippable) is required.
-  - `FrameMode::Single` decodes exactly one frame, Zstandard or
-    skippable, and stops: sessions leave the rest unconsumed, one-shot calls
-    report `TrailingData`. A skippable frame ends the operation with no
-    output, as `ZSTD_decompressStream` reports a frame complete (returns 0)
-    after either kind; a reader of single-frame members therefore sees a
-    trailing skippable frame, or a stream of only skippable frames, as
-    complete empty members, and a skippable frame before a Zstandard frame
-    as its own member.
-- **`DecodeLimits`**: the window limit in bytes (default `2^27`, the
-  reference's `ZSTD_WINDOWLOG_LIMIT_DEFAULT`; `2^10..=2^31` through
-  `with_max_window_log`, as the reference's streaming `ZSTD_d_windowLogMax`
-  allows) and optional input and output byte budgets over a whole
-  operation. `with_unbounded_window` raises the limit to
-  `UNBOUNDED_WINDOW_SIZE` (`0xF000_0000`, exponent 31 with mantissa 7), the
-  widest window `ZSTD_getFrameHeader` accepts and so the reference's
-  one-shot rule; `max_window_log` then reports 31. `FrameDecoder::begin`
-  compares the frame's declared window size against the limit in every
-  API, and the sequence executor's 32-bit indices are asserted to fit
-  `UNBOUNDED_WINDOW_SIZE` plus the block slack.
-- **One-shot.** `decompress` returns a new vector; `decompress_into`
-  appends and returns the appended range, truncating back on error;
-  `decompress_to_slice` fills a caller slice and reports `OutputTooSmall`
-  with the slice completely filled. `decompress_to_uninit` does the same
-  into `&mut [MaybeUninit<u8>]` and writes nothing past the result; see
-  [uninitialized output](decoder-uninit-output.md).
-- **Incremental.** `start()` borrows the decoder, `into_session()` owns it.
-  Both run the same `core::Stream` state machine; see below. Each has
-  `process_uninit`, the same call into `&mut [MaybeUninit<u8>]`, which may
-  be mixed with `process` and writes exactly `output[..produced]`.
-- **Retention.** `RetentionPolicy` (shared with the encoder) is applied
-  after each one-shot operation, when a session's operation finishes or
-  fails, when the next operation starts, and by
-  `DecoderSessionOwned::{reinit, into_decompressor}`. `trim` applies a
-  policy once; releasing drops every buffer but keeps the session state, so
-  a finished session still reports `Finished`.
+  - `FrameMode::Single` decodes exactly one frame, Zstandard or skippable, and
+    stops. Sessions leave the rest unconsumed, and one-shot calls report
+    `TrailingData`. A skippable frame ends the operation with no output. In the
+    same way, `ZSTD_decompressStream` reports a frame complete (returns 0)
+    after either kind. A reader of single-frame members therefore sees these
+    skippable frames as members:
+    - A trailing skippable frame is a complete empty member.
+    - In a stream of only skippable frames, the frames are complete empty
+      members.
+    - A skippable frame before a Zstandard frame is its own member.
+- **`DecodeLimits`** holds the window limit in bytes and optional input and
+  output byte budgets over a whole operation. The default window limit is
+  `2^27`, the reference's `ZSTD_WINDOWLOG_LIMIT_DEFAULT`.
+  `with_max_window_log` can set a limit in `2^10..=2^31`, as the reference's
+  streaming `ZSTD_d_windowLogMax` allows.
+  - `with_unbounded_window` raises the limit to `UNBOUNDED_WINDOW_SIZE`
+    (`0xF000_0000`, exponent 31 with mantissa 7). This is the widest window
+    that `ZSTD_getFrameHeader` accepts, and so it is the reference's one-shot
+    rule. `max_window_log` then reports 31.
+  - `FrameDecoder::begin` compares the frame's declared window size against the
+    limit in every API. An assertion checks that the sequence executor's 32-bit
+    indices fit `UNBOUNDED_WINDOW_SIZE` plus the block slack.
+- **One-shot.** There are four calls:
+  - `decompress` returns a new vector.
+  - `decompress_into` appends and returns the appended range. On error, it
+    truncates the vector back.
+  - `decompress_to_slice` fills a caller slice. It reports `OutputTooSmall`
+    with the slice completely filled.
+  - `decompress_to_uninit` does the same into `&mut [MaybeUninit<u8>]` and
+    writes nothing past the result. See
+    [uninitialized output](decoder-uninit-output.md).
+- **Incremental.** `start()` borrows the decoder, and `into_session()` owns it.
+  Both run the same `core::Stream` state machine, which is described below.
+  Each has `process_uninit`, the same call into `&mut [MaybeUninit<u8>]`. A
+  caller may mix `process_uninit` with `process`. `process_uninit` writes
+  exactly `output[..produced]`.
+- **Retention.** `RetentionPolicy` (shared with the encoder) is applied at
+  these points:
+  - after each one-shot operation
+  - when a session's operation finishes or fails
+  - when the next operation starts
+  - when `DecoderSessionOwned::{reinit, into_decompressor}` runs
+
+  `trim` applies a policy once. A release drops every buffer but keeps the
+  session state, so a finished session still reports `Finished`.
 - **I/O.** `reader(R)` and `writer(W)` (module `decompressor::io`) own one
-  8 KiB buffer each; a failed `DecoderWriter::finish` returns the writer in
+  8 KiB buffer each. A failed `DecoderWriter::finish` returns the writer in
   the crate-wide `io::FinishError`.
-- **Dictionaries.** Every entry point has a `*_with_dictionary` twin taking
-  `impl Into<DictionaryRef>`; see [Dictionaries](#dictionaries).
-  `DecoderSession<'d>` keeps its single lifetime: `start_with_dictionary`
-  borrows the dictionary for `'d` too. `DecoderSessionOwned<D>` owns any
-  `D: AsRef<DecodeDictionary>` (an `Arc` shares one); `D` defaults to
-  `DecodeDictionary`, so `DecoderSessionOwned` without parameters still
-  names the plain owned session.
+- **Dictionaries.** Every entry point has a `*_with_dictionary` twin that takes
+  `impl Into<DictionaryRef>`. See [Dictionaries](#dictionaries).
+  `DecoderSession<'d>` keeps its single lifetime, because
+  `start_with_dictionary` borrows the dictionary for `'d` too.
+  `DecoderSessionOwned<D>` owns any `D: AsRef<DecodeDictionary>` (an `Arc`
+  shares one). `D` defaults to `DecodeDictionary`, so `DecoderSessionOwned`
+  without parameters still names the plain owned session.
 
 ## Errors
 
@@ -224,38 +239,43 @@ graph LR
 ```
 
 - Entropy-level code returns `InvalidDataKind`, a `#[non_exhaustive]`
-  enum naming the malformed structure: `Magic`, `FrameHeader`,
+  enum that names the malformed structure: `Magic`, `FrameHeader`,
   `SkippableFrame`, `BlockType`, `BlockSize`, `LiteralsSection`,
   `HuffmanTable`, `HuffmanStream`, `FseTable`, `SequencesSection`,
   `SequenceStream`, `LiteralsOverrun`, `Offset`.
 - The frame and stream layers return `DecodeError` (`#[non_exhaustive]`,
-  `thiserror`): `InvalidData { kind }` (with `kind` as its `source`),
-  `UnexpectedEndOfInput`, `TrailingData`, `OutputTooSmall`,
-  `ChecksumMismatch`, `ContentSizeMismatch`, `DictionaryUnsupported` (the
-  frame names a dictionary and the operation has none),
-  `DictionaryMismatch { expected, frame }` (the operation's dictionary
-  declares another ID, or none), `WindowLimitExceeded`,
-  `InputLimitExceeded`, `OutputLimitExceeded`, `AllocationFailed`,
-  `InvalidState`.
-- Building a `DecodeDictionary` returns `crate::dictionary::DictionaryError`:
+  `thiserror`). Its variants are:
+  - `InvalidData { kind }`, with `kind` as its `source`
+  - `UnexpectedEndOfInput`, `TrailingData`, `OutputTooSmall`,
+    `ChecksumMismatch` and `ContentSizeMismatch`
+  - `DictionaryUnsupported`: the frame names a dictionary and the operation has
+    none
+  - `DictionaryMismatch { expected, frame }`: the operation's dictionary
+    declares another ID, or none
+  - `WindowLimitExceeded`, `InputLimitExceeded`, `OutputLimitExceeded`,
+    `AllocationFailed` and `InvalidState`
+- `DecodeDictionary` constructors return `crate::dictionary::DictionaryError`:
   `NotZstdFormat` or `Corrupted`. The core's entropy parser reports an
   `InvalidDataKind`, which the dictionary layer maps to `Corrupted`.
 - Sessions wrap errors in `DecodeFailure { error, consumed, produced }`,
-  the exact progress of the failing call; `From<DecodeFailure>` recovers
-  the error. Failures are terminal for the operation; the decoder is
+  the exact progress of the failing call. `From<DecodeFailure>` recovers
+  the error. Failures are terminal for the operation, but the decoder is
   reusable.
-- `From<DecodeError> for std::io::Error` maps format errors to
-  `InvalidData`, truncation to `UnexpectedEof`, contract violations to
-  `InvalidInput`, allocation failure to `OutOfMemory` and limits to `Other`.
+- `From<DecodeError> for std::io::Error` maps each group of errors to one kind:
+  - Format errors become `InvalidData`.
+  - Truncation becomes `UnexpectedEof`.
+  - Contract violations become `InvalidInput`.
+  - Allocation failure becomes `OutOfMemory`.
+  - Limits become `Other`.
 
 ## Streaming state machine
 
 `core::stream::Stream` is a resumable parser over arbitrary input pieces.
-Every header is collected in a scratch buffer before it is acted on, and
-so is the content of a block (at most 128 KiB) that arrives in pieces, so
-the parsers below it never see partial data and never need to suspend. A
-block whose content is all in the call's input is decoded where it lies,
-without that copy.
+It collects every header in a scratch buffer before it acts on the header. It
+does the same with the content of a block (at most 128 KiB) that arrives in
+pieces. Thus the parsers below it never see partial data and never need to
+suspend. When a block's content is all in the call's input, the block is
+decoded where it lies, without that copy.
 
 ```mermaid
 stateDiagram-v2
@@ -283,13 +303,13 @@ stateDiagram-v2
     Finished --> [*]
 ```
 
-`FrameEnd` is not a stored state: `end_frame` counts the frame and picks
+`FrameEnd` is not a stored state. `end_frame` counts the frame and picks
 `Magic` or `Done` directly.
 
-Every `process` call first delivers pending output from the history; it
-returns `NeedsOutput` while any remains, so a new block is only decoded
-once the previous one is fully delivered. Each state then either has
-enough bytes to advance or returns `NeedsInput`.
+Every `process` call first delivers pending output from the history. The call
+returns `NeedsOutput` while any pending output remains. Thus a new block is
+only decoded once the previous one is fully delivered. Each state then either
+has enough bytes to advance or returns `NeedsInput`.
 
 ### The incremental contract
 
@@ -307,14 +327,14 @@ stateDiagram-v2
     Failed --> Failed: InvalidState
 ```
 
-- `Process` with empty input only drains output; it never ends the input.
+- `Process` with empty input only drains output. It never ends the input.
 - In `Concatenated` mode a frame boundary is `NeedsInput` until `Finish`
-  confirms the input ends there. `Finish` with the input exhausted inside
+  confirms that the input ends there. `Finish` with the input exhausted inside
   a frame, or before any frame, is `UnexpectedEndOfInput`.
 - The input budget slices each call's input to what remains of the
-  budget; if the decoder then still needs input, the call fails with
+  budget. If the decoder then still needs input, the call fails with
   `InputLimitExceeded`. The output budget is checked after each block is
-  regenerated, before any of it is delivered.
+  regenerated, before any of the block is delivered.
 
 ### One call
 
@@ -348,35 +368,36 @@ sequenceDiagram
 
 ### History and window
 
-`core::history::History` is one buffer that holds the frame's retained
-history followed by undelivered output, kept initialized past its fill
-mark with room for a block and the copies' 32-byte overlength. Blocks are
-regenerated after the fill mark, and matches copy from the same buffer, so
+`core::history::History` is one buffer. It holds the frame's retained history,
+followed by undelivered output. Past its fill mark, the buffer is kept
+initialized with room for a block and the copies' 32-byte overlength. Blocks
+are regenerated after the fill mark, and matches copy from the same buffer, so
 history never wraps.
-Before each block (all output delivered), if the buffer is longer than
-`window + max(window, 128 KiB)` it drops everything but the last `window`
-bytes. Compaction therefore moves each byte at most once on average, and
-the buffer never exceeds `2 * window + 128 KiB` (window `>= 128 KiB`): the
-retained window, a window of slack and one block.
+
+Compaction can occur before each block, when all output is delivered. If the
+buffer is longer than `window + max(window, 128 KiB)`, it drops everything but
+the last `window` bytes. Compaction therefore moves each byte at most once on
+average. For the same reason, the buffer never exceeds `2 * window + 128 KiB`
+(window `>= 128 KiB`): the retained window, a window of slack and one block.
 A single-segment frame's window is its content size, so its history is
 never compacted.
 
-The one-shot driver (`Stream::walk`, behind `decode_all` and
-`decode_to_slice`) parses straight from the input slice, with no scratch
-copies, and regenerates into the caller's vector or slice, which serves as
-history; each frame's history starts at its first byte in the output, so a
-`decompress_into` prefix is never referenced. `decompress_to_slice`
+The one-shot driver is `Stream::walk`, behind `decode_all` and
+`decode_to_slice`. It parses straight from the input slice, with no scratch
+copies. It regenerates into the caller's vector or slice, which serves as
+history. Each frame's history starts at the frame's first byte in the output,
+so a `decompress_into` prefix is never referenced. `decompress_to_slice`
 decodes straight into `dst` when every frame declares a content size that
-fits, and otherwise (or on any error) takes the incremental path, which
+fits. Otherwise, or on any error, it takes the incremental path, which
 defines its results.
 
 ## Dictionaries
 
 A dictionary is parsed once, when a `DecodeDictionary` is built
-(`ZSTD_createDDict_advanced` and `ZSTD_loadEntropy_intoDDict`), and
-borrowed by each operation; the decoder keeps no reference to it between
-calls, so `Stream::process`, `decode_all` and `decode_to_slice` take it as
-an `Option<DictView>` argument on every call.
+(`ZSTD_createDDict_advanced` and `ZSTD_loadEntropy_intoDDict`). Each operation
+borrows it. The decoder keeps no reference to the dictionary between calls, so
+`Stream::process`, `decode_all` and `decode_to_slice` take it as an
+`Option<DictView>` argument on every call.
 
 ```mermaid
 flowchart TD
@@ -395,24 +416,24 @@ flowchart TD
 ```
 
 - `parse_decode_parts(bytes, content)` (crate-private, in
-  `dictionary::decode`) returns `DecodeParts { id, entropy, header_len }` without
-  holding the bytes; `DecodeParts::view(bytes)` pairs them with whatever
-  owns them. `DecodeDictionary` is one such owner; `PreparedDictionary`
-  (with `compression`) is the other, and `DictionaryRef::Prepared` views
-  its bytes the same way.
-- History is the content alone: all the bytes of raw content, and for
-  the Zstandard format the bytes after the magic number, ID, entropy
+  `dictionary::decode`) returns `DecodeParts { id, entropy, header_len }` and
+  does not hold the bytes. `DecodeParts::view(bytes)` pairs the parts with
+  whatever owns the bytes. `DecodeDictionary` is one such owner.
+  `PreparedDictionary` (with `compression`) is the other, and
+  `DictionaryRef::Prepared` views its bytes the same way.
+- History is the content alone. For raw content, that is all the bytes. For
+  the Zstandard format, it is the bytes after the magic number, ID, entropy
   tables and repeat offsets (`header_len`, the reference's
-  `ZSTD_DDict::dictHeaderSize`). `DecodeParts::view` cuts the bytes there
-  and `DecodeDictionary::content_len` counts what is left. Since zstd
-  1.6.0 (#4991) `ZSTD_copyDDictParameters` starts `prefixStart` and
+  `ZSTD_DDict::dictHeaderSize`). `DecodeParts::view` cuts the bytes there,
+  and `DecodeDictionary::content_len` counts what is left.
+- Since zstd 1.6.0 (#4991), `ZSTD_copyDDictParameters` starts `prefixStart` and
   `virtualStart` after the header, as `ZSTD_decompress_insertDictionary`
-  already did, so a match reaching into it is `InvalidDataKind::Offset`
-  (`corruption_detected` in the reference); 1.5.7 kept the header as
-  history.
+  already did. Thus a match that reaches into the header is
+  `InvalidDataKind::Offset` (`corruption_detected` in the reference). zstd 1.5.7
+  kept the header as history.
 - The Huffman table's pair rows and its lockstep copy of the single rows
-  are built when the dictionary is parsed (`HuffmanTable::build_shared`),
-  so decoding reads the shared table without modifying it
+  are built when the dictionary is parsed (`HuffmanTable::build_shared`).
+  Thus decoding reads the shared table and does not modify it
   (`HuffmanTable::decode_streams_shared`).
 
 ### Frame start
@@ -442,32 +463,37 @@ sequenceDiagram
     end
 ```
 
-- **IDs** follow `ZSTD_decodeFrameHeader`: a frame without a dictionary ID
-  decodes with any dictionary or without one; a frame with ID `f` needs a
-  dictionary declaring `f`. Raw content declares no ID.
-- **Entropy** follows `ZSTD_copyDDictParameters`: a Zstandard-format
-  dictionary sets the reference's `litEntropy` and `fseEntropy`, so the
-  frame's first treeless literals block and its first repeat-mode sequence
-  tables use the dictionary's tables (`TreeSource::Dictionary`,
-  `SlotContent::Dictionary`), and its repeat offsets start at the
-  dictionary's. A block that describes its own tables replaces them for
-  the rest of the frame. Raw dictionaries leave the frame-start state of a
+- **IDs** follow `ZSTD_decodeFrameHeader`. A frame without a dictionary ID
+  decodes with any dictionary or without one. A frame with ID `f` needs a
+  dictionary that declares `f`. Raw content declares no ID.
+- **Entropy** follows `ZSTD_copyDDictParameters`. A Zstandard-format
+  dictionary sets the reference's `litEntropy` and `fseEntropy`. As a result:
+  - The frame's first treeless literals block and its first repeat-mode
+    sequence tables use the dictionary's tables (`TreeSource::Dictionary`,
+    `SlotContent::Dictionary`).
+  - The frame's repeat offsets start at the dictionary's.
+
+  A block that describes its own tables replaces the dictionary's tables for
+  the rest of the frame. Raw dictionaries leave the same frame-start state as a
   frame without a dictionary.
 - **History.** The dictionary's content is a separate segment before the
-  frame's first byte (the reference's `extDict`): it is never copied into
-  the output or the streaming history. A block may reach into it while the
-  frame's output before the block is below the frame's window, and only
-  when the executor's history starts at the frame's first byte; an offset
-  may then reach `output + dictionary length` bytes back, whatever the
-  window, as `oLitEnd - virtualStart` bounds it in the reference. The
-  reference encoder references a dictionary only from blocks that end
-  within one window of it (`ZSTD_checkDictValidity`), and the first window
-  is never compacted out of the streaming history, so every frame it writes
-  decodes. Past the first window, offsets are bounded by the window as
-  without a dictionary.
-- **Hot loop.** The fast path's offset test is unchanged; a sequence that
-  fails it calls the cold `execute_exactly`, which is where the
-  dictionary's reach and the two-segment copy live. Frames without a
+  frame's first byte (the reference's `extDict`). It is never copied into
+  the output or the streaming history.
+  - A block may reach into the content only when two conditions are true. The
+    frame's output before the block is below the frame's window, and the
+    executor's history starts at the frame's first byte.
+  - An offset may then reach `output + dictionary length` bytes back, whatever
+    the window. In the reference, `oLitEnd - virtualStart` bounds the offset in
+    the same way.
+  - The reference encoder references a dictionary only from blocks that end
+    within one window of it (`ZSTD_checkDictValidity`). The first window
+    is never compacted out of the streaming history. Thus this decoder decodes
+    every frame that the reference encoder writes.
+  - Past the first window, the window bounds offsets, as it does without a
+    dictionary.
+- **Hot loop.** The fast path's offset test is unchanged. A sequence that
+  fails it calls the cold `execute_exactly`, which holds the check of the
+  dictionary's reach and the two-segment copy. Frames without a
   dictionary execute the same instructions as before (see
   [decoder fast paths](decoder-performance.md#dictionaries)).
 
@@ -499,95 +525,114 @@ flowchart TD
     End -->|yes| Rest[append remaining literals; save repeat offsets]
 ```
 
-Invariants each layer relies on:
+Each layer relies on these invariants:
 
-- **Bit readers.** Readers start after the end marker of the last byte (a
-  zero last byte is rejected); sequence streams are valid only when
-  consumed exactly, and Huffman streams whenever the reference accepts
-  them (see [Huffman stream ends](#huffman-stream-ends)). `BitContainer` (Huffman and sequence streams) is refilled where
-  the reference refills, and once reads pass the start its unread-bit count wraps
-  above 64, so such streams are rejected; the Huffman weight decoder
-  reads zeros past the start through the same container and checks
-  `overflowed` (`BIT_DStream_overflow`) as the reference's FSE decoder does. Reads are
-  at most 56 bits (the widest is a 31-bit offset).
-- **FSE.** `read_distribution` accepts accuracy logs `5..=15` and requires
-  the probabilities to sum exactly to the table size with no symbol above
-  the alphabet; callers then cap the log (LL/ML 9, OF 8, Huffman weights 6).
-  Huffman weights are also rejected when `FSE_DECOMPRESS_WKSP_SIZE_U32` of
-  their log and symbol count exceeds the reference's fixed
-  `HUF_READ_STATS_WORKSPACE_SIZE_U32` (sized for log 6 over symbols
-  `0..=11`), so a 6-bit weight table describing symbol 12 or above fails,
-  as `FSE_decompress_wksp` reports `tableLog_tooLarge`.
-  `FseTable::from_distribution` follows RFC 8878 section 4.1.1 (and
-  matches Appendix A row for row); `SeqTable::fill_rows` spreads the same
-  way and adds each symbol's baseline and extra-bit count from static
-  alphabet rows. Basic sequence modes borrow complete predefined tables
-  built at compile time. Custom tables retain their private allocations;
-  repeat mode reuses the selected static, private or dictionary table.
-  Every state a table produces indexes that table.
-- **Huffman.** Weights above 12 or trees deeper than 12 bits are rejected;
-  the implied last weight must complete a power of two and there must be an
-  even number, at least two, of weight-1 symbols. The lookup table is
-  indexed by the next `log` bits; codes are assigned by ascending weight,
+- **Bit readers.** Readers start after the end marker of the last byte. A
+  zero last byte is rejected. Sequence streams are valid only when they are
+  consumed exactly. Huffman streams are valid whenever the reference accepts
+  them (see [Huffman stream ends](#huffman-stream-ends)).
+  - `BitContainer` (Huffman and sequence streams) is refilled where the
+    reference refills. Once reads pass the start, its unread-bit count wraps
+    above 64, so such streams are rejected.
+  - The Huffman weight decoder reads zeros past the start through the same
+    container. It checks `overflowed` (`BIT_DStream_overflow`) as the
+    reference's FSE decoder does.
+  - Reads are at most 56 bits (the widest is a 31-bit offset).
+- **FSE.** `read_distribution` accepts accuracy logs `5..=15`. It requires
+  the probabilities to sum exactly to the table size, with no symbol above
+  the alphabet. Callers then cap the log (LL/ML 9, OF 8, Huffman weights 6).
+  - Huffman weights have one more limit. They are rejected when
+    `FSE_DECOMPRESS_WKSP_SIZE_U32` of their log and symbol count exceeds the
+    reference's fixed `HUF_READ_STATS_WORKSPACE_SIZE_U32`. That size fits log 6
+    over symbols `0..=11`. Thus a 6-bit weight table that describes symbol 12
+    or above fails, as `FSE_decompress_wksp` reports `tableLog_tooLarge`.
+  - `FseTable::from_distribution` follows RFC 8878 section 4.1.1 (and
+    matches Appendix A row for row). `SeqTable::fill_rows` spreads the same
+    way and adds each symbol's baseline and extra-bit count from static
+    alphabet rows.
+  - Basic sequence modes borrow complete predefined tables built at compile
+    time. Custom tables retain their private allocations. Repeat mode reuses
+    the selected static, private or dictionary table.
+  - Every state that a table produces indexes that table.
+- **Huffman.** Weights above 12 or trees deeper than 12 bits are rejected.
+  The implied last weight must complete a power of two. The number of weight-1
+  symbols must be even and at least two. The lookup table is
+  indexed by the next `log` bits. Codes are assigned by ascending weight,
   then symbol. Rows are replicated to a 12-bit lookup.
-- **Literals.** Regenerated size at most the block maximum; four streams
+- **Literals.** The regenerated size is at most the block maximum. Four streams
   need at least six literals and a 6-byte jump table plus four non-empty
-  streams; the Huffman table persists across blocks of one frame, with the
-  decoder type (`TableKind`) the reference read it for.
-- **Sequences.** Repeat mode needs an earlier table in the frame; an RLE
+  streams. The Huffman table persists across blocks of one frame, with the
+  decoder type (`TableKind`) for which the reference read it.
+- **Sequences.** Repeat mode needs an earlier table in the frame. An RLE
   symbol must be in its alphabet. Each sequence is checked before it is
-  executed: literal length within the remaining literals, block output
-  within the block maximum, and `0 < offset <= min(window, bytes of this
-  frame produced so far)`. The repeat-offset rules (including
-  `Repeated_Offset1 - 1` for a zero literal length) follow the reference
-  exactly; a zero offset is `Offset`.
-- **Headers.** `FrameHeader::parse` reads the fields at the offsets
+  executed:
+  - The literal length is within the remaining literals.
+  - The block output is within the block maximum.
+  - `0 < offset <= min(window, bytes of this frame produced so far)`.
+
+  The repeat-offset rules (including `Repeated_Offset1 - 1` for a zero literal
+  length) follow the reference exactly. A zero offset is `Offset`.
+- **Headers.** `FrameHeader::parse` reads the fields at the offsets that
   `header_size` fixed, through `dictionary_id_size`, `described_window_size`
-  and `read_le`; `sequence_count` reads `Number_of_Sequences` before
-  `read_header_on` updates the tables. These and `BlockHeader::parse` are
-  proved against RFC 8878 in [formal verification](formal-verification.md),
-  including that none of their indexing can panic.
-- **Frames.** The reserved descriptor bit must be clear; a non-zero
-  dictionary ID must match the operation's dictionary; the window must be
-  within the limit (single-segment frames: the content size). The
-  regenerated size
-  may never exceed a declared content size and must equal it after the
-  last block; the checksum is the low 32 bits of XXH64 with seed 0.
+  and `read_le`. `sequence_count` reads `Number_of_Sequences` before
+  `read_header_on` updates the tables. These functions and
+  `BlockHeader::parse` are proved against RFC 8878 in
+  [formal verification](formal-verification.md). The proof includes that none
+  of their indexing can panic.
+- **Frames.** These rules apply to each frame:
+  - The reserved descriptor bit must be clear.
+  - A non-zero dictionary ID must match the operation's dictionary.
+  - The window must be within the limit (single-segment frames: the content
+    size).
+  - The regenerated size may never exceed a declared content size and must
+    equal it after the last block.
+  - The checksum is the low 32 bits of XXH64 with seed 0.
 
 ## Huffman stream ends
 
 RFC 8878 calls a Huffman stream faulty unless decoding it consumes every
 bit exactly. zstd 1.5.7 and 1.6.0 (`huf_decompress.c`) do not always check that,
-and this decoder accepts exactly what they accept:
+and this decoder accepts exactly what they accept. The details are as follows.
 
-- **Fast four-stream path.** `HUF_decompress4X{1,2}_usingDTable_internal_fast`
-  runs for four streams when the tree is at most 11 bits deep (its table
-  log is then `HUF_DECODER_FAST_TABLELOG`), every stream holds at least
-  eight bytes, and the fourth segment is not empty. Its C loops read each
-  stream as a continuation of the bytes before it, down to the jump
-  table; each stream is then finished by `HUF_decodeStreamX{1,2}` over a
-  reader whose start is the jump table, and only the regenerated length is
-  checked. A stream may therefore stop short of its first bit, or read on
-  into the previous stream, the jump table and, past them, the wrapped
-  container of `BIT_lookBitsFast`. The one rejection after the loop
-  (`HUF_initRemainingDStream`) is a stream whose loop position moved more
-  than a word before its own start, which depends on how many rounds the
-  loop ran: those round counts (`ip[0] - ilowest` over 7, and the outputs'
-  room over 5 or 10) and the loop's exit when one position crosses
-  another are ported as they are. The fast path also opens streams whose
-  last byte is zero.
-- **Pair decoding.** `HUF_decodeLastSymbolX2` caps the bits a stream's
-  last pair lookup consumes at the container's end, so a stream whose last
-  lookup reads past its bits still ends exactly. This applies on every
-  path that decodes pairs, including the general four-stream body and a
-  single stream.
-- **Decoder type.** A `Compressed_Literals_Block` reads its tree for
-  single symbols when it has one stream (`HUF_decompress1X1_DCtx_wksp`)
-  and as `HUF_selectDecoder` chooses for four, from the literal count and
-  the section size including the tree; a dictionary's tree is read for
-  pairs (`ZSTD_loadDEntropy`). A `Treeless_Literals_Block` keeps the type
-  of the table it reuses. `HuffmanTable` records it as a `TableKind`,
-  which `literals` and `dictionary` set after each read.
+**Fast four-stream path.** `HUF_decompress4X{1,2}_usingDTable_internal_fast`
+runs for four streams when all of these conditions are true:
+
+- The tree is at most 11 bits deep (its table log is then
+  `HUF_DECODER_FAST_TABLELOG`).
+- Every stream holds at least eight bytes.
+- The fourth segment is not empty.
+
+The path's C loops read each stream as a continuation of the bytes before
+it, down to the jump table. `HUF_decodeStreamX{1,2}` then finishes each stream
+over a reader whose start is the jump table, and only the regenerated length is
+checked. A stream may therefore stop short of its first bit. It may also read
+on into the previous stream, the jump table and, past them, the wrapped
+container of `BIT_lookBitsFast`.
+
+There is one rejection after the loop (`HUF_initRemainingDStream`). It rejects
+a stream whose loop position moved more than a word before the stream's own
+start. That position depends on how many rounds the loop ran. Two parts of the
+loop are therefore ported as they are:
+
+- the round counts (`ip[0] - ilowest` over 7, and the outputs' room over 5 or
+  10)
+- the loop's exit when one position crosses another
+
+The fast path also opens streams whose last byte is zero.
+
+**Pair decoding.** `HUF_decodeLastSymbolX2` limits how many bits a stream's
+last pair lookup consumes. The limit is the container's end. Thus a stream
+whose last lookup reads past its bits still ends exactly. This applies on every
+path that decodes pairs, including the general four-stream body and a
+single stream.
+
+**Decoder type.** A `Compressed_Literals_Block` reads its tree for single
+symbols when it has one stream (`HUF_decompress1X1_DCtx_wksp`). For four
+streams it reads the tree as `HUF_selectDecoder` chooses, from the literal
+count and the section size including the tree. A dictionary's tree is read for
+pairs (`ZSTD_loadDEntropy`). A `Treeless_Literals_Block` keeps the type
+of the table it reuses. `HuffmanTable` records the type as a `TableKind`,
+which `literals` and `dictionary` set after each read.
 
 ```mermaid
 flowchart TD
@@ -610,29 +655,31 @@ flowchart TD
     General -->|no| Reject
 ```
 
-The exact decoder stays the only hot path. Whatever it accepts the
-reference accepts with the same literals: an exactly consumed stream reads
-only its own bits, which every reference path decodes to the same
-symbols, and no reference check fails on it. Only a section it rejects
-reaches `huffman::reference`, a scalar port that follows the reference's
-control flow statement for statement over a model of `BIT_DStream_t`
-(`BitStream`) and the fast loops' sentinel containers; its verdict and
-literals are final. The port builds `HUF_DEltX2` rows on demand from the
-single-symbol rows (a pair when both codes fit in the table log), which
-is how `HUF_fillDTableX2` fills them, also for 12-bit trees the pair rows
-of the hot path do not serve.
+The exact decoder stays the only hot path. Whatever the exact decoder accepts,
+the reference accepts with the same literals. The reason is that an exactly
+consumed stream reads only its own bits. Every reference path decodes those
+bits to the same symbols, and no reference check fails on the stream.
 
-The reference takes these paths on 64-bit little-endian hosts and, on
-x86-64 builds with dynamic BMI2 dispatch, only where the CPU has BMI2;
-elsewhere it uses the general body and rejects what the fast path
+Only a section that the exact decoder rejects reaches `huffman::reference`.
+This module is a scalar port that follows the reference's control flow
+statement for statement. It works over a model of `BIT_DStream_t`
+(`BitStream`) and the fast loops' sentinel containers. Its verdict and
+literals are final. The port builds `HUF_DEltX2` rows on demand from the
+single-symbol rows (a pair when both codes fit in the table log).
+`HUF_fillDTableX2` fills its rows in the same way. The port also does this for
+12-bit trees, which the pair rows of the hot path do not serve.
+
+The reference takes these paths on 64-bit little-endian hosts. On x86-64 builds
+with dynamic BMI2 dispatch, it takes them only where the CPU has BMI2.
+Elsewhere it uses the general body and rejects what the fast path
 accepts. This decoder follows the fast path on every host, so its verdicts
 do not depend on the machine.
 
 ## Compatibility with the reference decoder
 
 Valid frames decode identically. On malformed input the verdicts match the
-reference's, Huffman literal streams that are not consumed exactly
-included (see [Huffman stream ends](#huffman-stream-ends)), with these
+reference's. This includes Huffman literal streams that are not consumed
+exactly (see [Huffman stream ends](#huffman-stream-ends)). There are these
 deliberate exceptions:
 
 - **Offsets beyond the window.** Offsets are limited to the window as well
@@ -640,43 +687,47 @@ deliberate exceptions:
   reference's one-shot decoder only checks the latter, and its streaming
   decoder depends on its buffer layout. Reference encoders never emit
   such offsets.
-- **Block sizes.** Raw and RLE blocks larger than the block maximum and
-  compressed blocks regenerating more than it are rejected in every API,
-  as the reference's streaming decoder does; its one-shot decoder only
-  bounds compressed block input.
-- **Empty input** is `UnexpectedEndOfInput`; `ZSTD_decompress` returns an
+- **Block sizes.** Every API rejects raw and RLE blocks larger than the block
+  maximum, and compressed blocks that regenerate more than that maximum. The
+  reference's streaming decoder does the same. The reference's one-shot decoder
+  only bounds compressed block input.
+- **Empty input** is `UnexpectedEndOfInput`, but `ZSTD_decompress` returns an
   empty result.
-- **Window limit.** The limit applies to one-shot calls too (the
+- **Window limit.** The limit applies to one-shot calls too. The
   reference's one-shot API ignores `ZSTD_d_windowLogMax` and accepts any
-  window of exponent at most 31, up to 3.75 GiB; `with_unbounded_window`
-  matches that, and `mzstd-ffi`'s one-shot `mzstd_decompress` uses it),
-  and the default limit is exactly `2^27`, where the reference's streaming
+  window of exponent at most 31, up to 3.75 GiB. `with_unbounded_window`
+  matches that, and `mzstd-ffi`'s one-shot `mzstd_decompress` uses it. The
+  default limit is exactly `2^27`, but the reference's streaming
   default is `2^27 + 1` bytes.
 - **Huffman depth.** Trees of 12 bits are accepted, as by the reference,
   although RFC 8878 caps literal codes at 11 bits.
 - **Dictionary reach.** A dictionary's content is reachable only from
-  blocks that start while the frame's output is below its window. Since
-  zstd 1.6.0 the reference's streaming decoder applies the same rule: from
-  the first block that starts once `decodedSize >= windowSize`,
-  `ZSTD_checkContinuity` cuts the external segment to what is left of the
-  window, which for a contiguous history is nothing (1.5.7 kept it until its
-  ring buffer first wrapped). The reference's one-shot decoder still lets
-  any offset reach it. Reference encoders never reference a dictionary
-  later.
+  blocks that start while the frame's output is below its window.
+  - Since zstd 1.6.0 the reference's streaming decoder applies the same rule,
+    from the first block that starts once `decodedSize >= windowSize`.
+    `ZSTD_checkContinuity` then cuts the external segment to what is left of
+    the window, which for a contiguous history is nothing.
+  - zstd 1.5.7 kept the segment until its ring buffer first wrapped.
+  - The reference's one-shot decoder still lets any offset reach the content.
+    Reference encoders never reference a dictionary later.
 - **Dictionary acceptance** matches `ZSTD_DCtx_loadDictionary_advanced`
-  exactly: empty bytes are no dictionary, raw content is never rejected,
-  and Zstandard-format bytes are rejected where `ZSTD_loadDEntropy` rejects
-  them. `DictionaryContent::Zstd` on bytes without the magic number is
+  exactly:
+  - Empty bytes are no dictionary.
+  - Raw content is never rejected.
+  - Zstandard-format bytes are rejected where `ZSTD_loadDEntropy` rejects them.
+
+  `DictionaryContent::Zstd` on bytes without the magic number is
   `NotZstdFormat`, where the reference reports `dictionary_corrupted`.
 
 ## Magicless frames and header queries
 
-`DecoderConfig::with_format(FrameFormat::Magicless)` (`ZSTD_d_format`) makes
-`State::Magic` of the streaming machine, and the one-shot `walk`, skip the
-magic number and the skippable-frame check: every frame starts at its header
-descriptor, and concatenated frames follow header to header.
+`DecoderConfig::with_format(FrameFormat::Magicless)` (`ZSTD_d_format`) selects
+frames without a magic number. `State::Magic` of the streaming machine and the
+one-shot `walk` then skip the magic number and the skippable-frame check. Every
+frame starts at its header descriptor, and concatenated frames follow header to
+header.
 `decompressor::FrameHeaderInfo::parse(src, format)` ports
-`ZSTD_getFrameHeader_advanced` over `FrameHeader::parse`; see
+`ZSTD_getFrameHeader_advanced` over `FrameHeader::parse`. See
 [OpenZL integration](openzl-integration.md#decoder-side).
 
 ```mermaid
@@ -692,40 +743,42 @@ stateDiagram-v2
 ## Known gaps
 
 - **AArch64 Huffman verdicts.** On AArch64, zstd 1.6.0's double-symbol
-  fast loop decodes the four streams evenly (`HUF_4X2_4WAY`); on x86-64,
+  fast loop decodes the four streams evenly (`HUF_4X2_4WAY`). On x86-64,
   and in 1.5.7 everywhere, the fourth stream runs on its own schedule
   (once per round and inside the reloads). The reference port follows the
   x86-64 schedule. Its verdicts on streams that are
   not consumed exactly have not been compared with an AArch64 build of the
   reference.
-- **Dictionaries.** Only one dictionary per operation: there is no
-  selection among several by frame ID (`ZSTD_d_refMultipleDDicts`), and
+- **Dictionaries.** An operation can have only one dictionary. There is no
+  selection among several by frame ID (`ZSTD_d_refMultipleDDicts`).
   `DecodeDictionary` always copies its bytes (no `ZSTD_dlm_byRef`). A
-  `PreparedDictionary` decodes through `DictionaryRef::Prepared`, which
-  views its own bytes with the `DecodeParts` it parsed when it was built.
+  `PreparedDictionary` decodes through `DictionaryRef::Prepared`. That variant
+  views the dictionary's own bytes with the `DecodeParts` that the dictionary
+  parsed when it was built.
 - **Speed.** Text at levels 1-3 decodes about 1.1x slower than the
-  reference; see [decoder fast paths](decoder-performance.md#known-gaps).
+  reference. See [decoder fast paths](decoder-performance.md#known-gaps).
 - **Streaming copies.** A session regenerates every block in `History`
-  and copies it to the caller's output. The reference does the same, but
-  decodes a frame straight into the output when all of it is in the
-  call's input and its declared size fits (`ZSTD_decompressStream`'s
-  single-pass shortcut); there is no such path here. On 64 frames of
-  64 KiB fed 64 KiB at a time into a 128 KiB buffer the reference takes
-  3725 us and a session 3823 (i9-13900K, 2026-12-15). A trial of such a
-  path took 3802, and 1214 us where a session takes 1220 on a thousand
-  120-byte frames (reference: 1224): a session goes on to the next frame
-  within one call, so only a frame that still finds room in the output
-  can take it, and the copy it saves is small next to the decoding. It
-  was not kept.
+  and copies it to the caller's output. The reference does the same, with one
+  exception, `ZSTD_decompressStream`'s single-pass shortcut. When all of a frame
+  is in the call's input and the frame's declared size fits, the reference
+  decodes the frame straight into the output. There is no such path here.
+  - One measurement feeds 64 frames of 64 KiB, 64 KiB at a time, into a 128 KiB
+    buffer (i9-13900K, 2026-12-15). The reference takes 3725 us and a session
+    takes 3823 us. A trial of such a path took 3802 us.
+  - On a thousand 120-byte frames, the trial took 1214 us where a session takes
+    1220 us (reference: 1224 us).
+  - A session goes on to the next frame within one call. Thus only a frame that
+    still finds room in the output can take the path. The copy that the path
+    saves is small next to the decoding. The path was not kept.
 - **Memory.** The streaming history can reach twice the window plus
-  128 KiB, where the reference keeps about one window plus two blocks; a
+  128 KiB, where the reference keeps about one window plus two blocks. A
   ring buffer would close the gap. Allocation follows the output actually
-  regenerated: `decompress`/`decompress_into` reserve a declared size up
+  regenerated. `decompress`/`decompress_into` reserve a declared size up
   front only up to 32 bytes per unread input byte, and grow with the output
   beyond that ([output paths](decoder-performance.md#output-paths)).
-- **Uninitialized output** has no `decompress_into` variant, and the
-  one-shot path zeroes compressed blocks' output, 4 KiB at a time just
-  ahead of the sequence loop, before decoding into it
+- **Uninitialized output** has no `decompress_into` variant. The
+  one-shot path zeroes the output of compressed blocks before it decodes into
+  that output. It zeroes 4 KiB at a time, just ahead of the sequence loop
   ([uninitialized output](decoder-uninit-output.md#known-gaps)).
   `decompress` zeroes only the room of sequences shorter than 1 KiB. There is
   no exact-size output contract, unlike mbrotli.

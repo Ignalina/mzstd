@@ -8,8 +8,11 @@ Recorded run: **long-20261112** (2026-11-12).
 ![Median compression speed and size relative to C](charts/overview.svg)
 
 All 8 datasets contribute equally to each median, including empty and tiny input.
-For each dataset, speed / C = C mean latency / mzstd mean latency;
-output / C = mzstd bytes / C bytes. Medians are taken over those ratios.
+Each median is taken over these per-dataset ratios:
+
+- Speed / C = C mean latency / mzstd mean latency.
+- Output / C = mzstd bytes / C bytes.
+
 Levels are ordered by mzstd median speed / C, highest first. Frames are byte-identical,
 so output / C is 1× at every level.
 

@@ -23,7 +23,7 @@ MAIN = "mzstd-main"
 SERIES = {"c-zstd": ENCODERS["c-zstd"], MAIN: ("mzstd main", "#56B4E9"), "mzstd": ENCODERS["mzstd"]}
 LEVELS = [-5, -1, *range(1, 23)]
 CORPORA = {
-    "empty": "Empty input; measures API overhead.",
+    "empty": "Empty input. It measures API overhead.",
     "tiny-text": "44-byte quick-brown-fox sentence.",
     "alice29": "Alice in Wonderland text from the Canterbury corpus (`testdata/alice29.txt`).",
     "text-1m": "Alice text repeated cyclically to 1 MiB.",
@@ -133,7 +133,7 @@ def summary(rows, level, main=None):
 def main_note(environment):
     """Describe the main-branch series, which comes from a separate run."""
     return (f"mzstd main is the same matrix measured on `{environment['main']['commit']}` in a process "
-            "beside this run's; its ratios use that run's C timings.")
+            "beside this run's. Its ratios use that run's C timings.")
 
 
 def number(value):
@@ -228,26 +228,27 @@ def level_page(rows, level, environment, source_link, environment_link, report_l
              f"[Raw results]({source_link}) · [Environment]({environment_link}) · [Run analysis]({report_link}).", "",
              "## Median across all datasets", "",
              f"Each of the {len(CORPORA)} datasets has equal weight, including empty and tiny input.",
-             "Speed / C = C mean latency / implementation mean latency; output / C = implementation bytes / C bytes.",
+             "", "- Speed / C = C mean latency / implementation mean latency.",
+             "- Output / C = implementation bytes / C bytes.", "",
              f"We take the median of these {len(CORPORA)} per-dataset ratios separately for speed and size.",
-             "1× matches C; higher speed and lower output are better. These are medians across datasets,",
+             "1× matches C. Higher speed and lower output are better. These are medians across datasets,",
              "not median sample latencies, and do not imply statistical significance.", "",
              f"![Median speed and output relative to C at level {level}](charts/l{level}-summary.svg)", "",
              *summary(rows, level, main), *(["", main_note(environment)] if main else []), "", "<details>", "<summary>Measurement setup and interpretation</summary>", "",
              f"zstd {versions['c-zstd']} (the C library built by `zstd-ffi`) and mzstd at the recorded",
-             "working tree compress identical bytes at this level. Every frame was checked byte-identical",
-             "to zstd's and decoded back to its input before any timing.", "",
+             "working tree compress identical bytes at this level. Before any timing, a check confirmed that",
+             "every frame is byte-identical to zstd's and decodes back to its input.", "",
              "These are cold native API measurements: construction, allocation, compression, and disposal.",
-             f"Complete known input; {sampling['samples']} samples, {sampling['warmup_seconds']:g} s warmup, "
+             f"Complete known input, {sampling['samples']} samples, {sampling['warmup_seconds']:g} s warmup, "
              f"at least {sampling['requested_measurement_seconds']:g} s measurement.",
              f"Host: {environment['cpu']}, {environment['affinity']} {environment['rustflags']}.", "",
              "Chart whiskers and table intervals describe 95% confidence bounds on mean timing.",
              "They do not capture all host or allocator variation. Throughput bounds are transformed latency bounds.",
-             "Output / input is compressed bytes divided by input bytes; smaller is better, and values above 100% mean expansion.",
+             "Output / input is compressed bytes divided by input bytes. Smaller is better, and values above 100% mean expansion.",
              "For empty input, throughput and output / input are undefined (—).",
              f"See the [run analysis]({report_link}#interpretation-limits) for measurement limitations.",
              "", "</details>", "", "## Dataset details", "",
-             f"Ordered by mzstd speed / C, highest first; all {len(CORPORA)} datasets are shown.",
+             f"This section shows all {len(CORPORA)} datasets in order of mzstd speed / C, highest first.",
              "This order uses recorded mean latency, not statistical significance. Bars start at zero.", "",
              " · ".join(f"[{corpus}](#{corpus})" for corpus in dataset_order(rows, level)), ""]
     for corpus in dataset_order(rows, level):
@@ -256,8 +257,8 @@ def level_page(rows, level, environment, source_link, environment_link, report_l
         length = c["input_bytes"]
         scale, unit = (1, "ns") if length == 0 else (1000, "µs")
         lines += [f"### {corpus}", "", f"{CORPORA[corpus]} **Input: {length:,} bytes.**", "",
-                  f"mzstd speed / C: **{c['mean_ns'] / own['mean_ns']:.3f}×**; "
-                  f"output: {own['compressed_bytes']:,} / {c['compressed_bytes']:,} bytes.",
+                  f"mzstd speed / C: **{c['mean_ns'] / own['mean_ns']:.3f}×**. "
+                  f"Output: {own['compressed_bytes']:,} / {c['compressed_bytes']:,} bytes.",
                   *main_speed(main, level, corpus), "",
                   f"![Level {level}: {corpus} speed and compressed size](charts/l{level}-{corpus}.svg)", "",
                   "<details>", "<summary>Exact measurements and confidence bounds</summary>", "",
@@ -314,8 +315,9 @@ def main():
                 f"[Raw results]({links[0]}) · [Environment]({links[1]}) · [Run analysis]({links[2]}).", "",
                 "![Median compression speed and size relative to C](charts/overview.svg)", "",
                 f"All {len(CORPORA)} datasets contribute equally to each median, including empty and tiny input.",
-                "For each dataset, speed / C = C mean latency / mzstd mean latency;",
-                "output / C = mzstd bytes / C bytes. Medians are taken over those ratios.",
+                "Each median is taken over these per-dataset ratios:", "",
+                "- Speed / C = C mean latency / mzstd mean latency.",
+                "- Output / C = mzstd bytes / C bytes.", "",
                 "Levels are ordered by mzstd median speed / C, highest first. Frames are byte-identical,",
                 "so output / C is 1× at every level.", "",
                 *([main_note(environment), ""] if main else []),

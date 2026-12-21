@@ -1,14 +1,17 @@
 # Configuration and features
 
-Three things are configured separately: the **encoder** (level and parameters),
-the **stream** (what you know about one input), and the **Cargo features**
-(which codecs and adapters are compiled in). Decoder settings are covered in
-[decompression and limits](decompression.md).
+You configure three things separately:
+
+- the **encoder** (level and parameters)
+- the **stream** (what you know about one input)
+- the **Cargo features** (which codecs and adapters the build includes)
+
+For decoder settings, see [decompression and limits](decompression.md).
 
 ## Choose a level first
 
-`EncoderConfig::default()` uses **level 3**. Levels run from -131072 to 22;
-negative levels trade size for speed, and level 0 is an alias for 3.
+`EncoderConfig::default()` uses **level 3**. Levels run from -131072 to 22.
+Negative levels are faster but give larger output. Level 0 is an alias for 3.
 
 ```rust
 use mzstd::{Compressor, EncoderConfig, Level};
@@ -29,11 +32,11 @@ sizes match the reference.
 
 ## Encoder settings
 
-`EncoderConfig` holds settings shared by successive frames:
+`EncoderConfig` holds the settings that successive frames share:
 
 | Setting | Type / method | Behavior |
 | --- | --- | --- |
-| Compression level | `Level` / `with_level` | -131072–22; default 3; 0 aliases 3 |
+| Compression level | `Level` / `with_level` | -131072–22. The default is 3, and 0 is an alias for 3 |
 | Advanced compression parameters | `CompressionParams` / `with_params` | Window, hash/chain/search logs, match length, target length, strategy |
 | Long distance matching | `LongDistanceMatching` / `with_long_distance_matching` | Automatic, disabled, or explicit `LdmParams` |
 | Content checksum | `with_checksum` | Add a checksum to the frame |
@@ -42,13 +45,15 @@ sizes match the reference.
 
 Explicit parameters override the level as `ZSTD_CCtx_setParameter` does.
 `Compressor::new` validates parameter combinations. `CParameter` provides a
-validated parameter-by-ID interface for integrations; see [OpenZL integration](../architecture/openzl-integration.md).
+validated parameter-by-ID interface for integrations. See
+[OpenZL integration](../architecture/openzl-integration.md).
 
-`StreamConfig` carries an `InputSize`: unknown by default, or
-`InputSize::Exact(input.len() as u64)` when the full length is known. Declared
-sizes are checked. Session scheduling is part of the byte-identity contract.
+`StreamConfig` carries an `InputSize`, which is unknown by default. When you know
+the full length, use `InputSize::Exact(input.len() as u64)`. The encoder checks
+declared sizes. Session scheduling is part of the byte-identity contract.
 
-Explicit parameters, a checksum and long distance matching on top of a level:
+This example adds explicit parameters, a checksum and long distance matching to a
+level:
 
 ```rust
 use mzstd::{CompressionParams, Compressor, EncoderConfig, LdmParams, Level, LongDistanceMatching, Strategy};
@@ -70,7 +75,7 @@ large windows, long distance matching and magicless frames.
 
 ## Cargo features
 
-The default feature set is `std`, `compression`, and `decompression`.
+The default features are `std`, `compression`, and `decompression`.
 
 | Configuration | Dependency |
 | --- | --- |
@@ -85,14 +90,16 @@ The default feature set is `std`, `compression`, and `decompression`.
 | `compression` | yes | `mzstd::compressor` |
 | `decompression` | yes | `mzstd::decompressor` |
 | `std` | yes | `std::error::Error`, `mzstd::io`, parallel compression |
-| `no_std` | no | Alloc-only build; overrides `std` and removes std-only I/O and parallel APIs |
+| `no_std` | no | Alloc-only build. It overrides `std` and removes std-only I/O and parallel APIs |
 | `framed` | no | `mzstd::framing`: seekable containers of resources and metadata. Its API may change in a patch release |
-| `hotpath`, `hotpath-cpu`, `hotpath-alloc`, `hotpath-callgrind`, `hotpath-cloud` | no | Profiling anchors; Callgrind instruction counts and hotpath Cloud upload |
+| `hotpath`, `hotpath-cpu`, `hotpath-alloc`, `hotpath-callgrind`, `hotpath-cloud` | no | Profiling anchors, Callgrind instruction counts and hotpath Cloud upload |
 
 See [codec features and no_std support](../architecture/codec-features.md) for
 the gates and the checked combinations.
 
 ## Not supported
+
+mzstd does not support:
 
 - External sequence producers
 - Legacy (v0.x) frames

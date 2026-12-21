@@ -1,7 +1,7 @@
 # Framing containers
 
 Package multiple resources, metadata, and optional dictionary references in an
-opt-in Zstandard container. This is useful when an application needs
+opt-in Zstandard container. A container is useful when an application needs
 resource boundaries or indexed access in addition to compression.
 
 ## Enable framing
@@ -13,24 +13,25 @@ mzstd = { version = "0.2.19", features = ["framed"] }
 
 The examples use std, compression, and decompression. Framing APIs may
 change in a patch release. Use `FramedDecompressor` to preserve resources and
-metadata. An ordinary Zstandard decoder extracts the concatenated visible resources and skips the
-container metadata, hidden resources, directory, and footer.
+metadata. An ordinary Zstandard decoder extracts the concatenated visible
+resources. It skips the container metadata, hidden resources, directory, and footer.
 
 | Concept | Meaning |
 | --- | --- |
 | Container | The enclosing structure, with resources and optional metadata/directory/footer |
 | Resource | One logical payload, compressed or stored verbatim |
-| Chunk | A bounded portion of a resource on the wire; each visible compressed chunk is a standard Zstandard frame |
-| Directory | Optional index used for seeking to selected resources |
+| Chunk | A bounded portion of a resource on the wire. Each visible compressed chunk is a standard Zstandard frame |
+| Directory | Optional index used to seek to selected resources |
 
 The library's parallel compressor emits **one raw Zstandard stream**. It does not
-emit framing containers. See [parallel compression](parallel.md) when the goal
-is compressing one input across cores.
+emit framing containers. To compress one input across cores, see
+[parallel compression](parallel.md).
 
 ## One container, two resources
 
-Use borrowed inputs when all resource bytes are available. The first resource
-below is Zstandard-compressed; the second is explicitly stored without compression.
+Use borrowed inputs when all resource bytes are available. In this example, the
+first resource is Zstandard-compressed. The second is explicitly stored without
+compression.
 
 ```rust
 use mzstd::framing::{
@@ -63,16 +64,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`compress_into` appends a container to a reusable Vec; `compress_to_slice`
-writes into caller storage. The owner can be reused for later containers.
+`compress_into` appends a container to a reusable Vec. `compress_to_slice`
+writes into caller storage. You can reuse the owner for later containers.
 The [framed compressor specification](../architecture/framing.md) describes
 size contracts, retention, and native incremental output APIs.
 
 ## Write resources and metadata
 
-Use a writer when resource input arrives gradually. Resource metadata precedes
-the resource it describes. Finish each resource before starting the next one,
-then finish the container.
+Use a writer when resource input arrives gradually. Write resource metadata before
+the resource that it describes. Finish each resource before you start the next one.
+Then finish the container.
 
 ```rust
 use mzstd::framing::{
@@ -126,22 +127,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Neither resource drop nor container drop performs I/O. Dropping an unfinished
-resource abandons its container. `try_finish` supports retrying resource
-finalization; a failed consuming container `finish` retains the writer in
-`FramingFinishError` for recovery through its `writer` and `error` fields. The
-in-memory example above keeps the error and discards the writer. See the
+Neither resource drop nor container drop performs I/O. If you drop an unfinished
+resource, you abandon its container.
+
+`try_finish` lets you retry resource finalization. Container `finish` consumes the
+writer. If it fails, `FramingFinishError` retains the writer for recovery through
+its `writer` and `error` fields. The in-memory example above keeps the error and
+discards the writer. See the
 [retry state machine](../architecture/framing.md#state-cancellation-and-retry).
 
 Metadata `id` is a caller-provided UTF-8 name, not an extraction path or a
-unique lookup key. Checksums are supplied by the caller; the writer does not
+unique lookup key. The caller supplies the checksums. The writer does not
 compute them and the decoder does not verify them.
 
 ## Indexed resource reads
 
-For a container with a central directory on a `Read + Seek` source, open the footer and
-directory, then read a selected resource. You can use a `File` in place of the
-in-memory `Cursor` below.
+Indexed reads need a container with a central directory on a `Read + Seek` source.
+Open the footer and directory, then read a selected resource. You can use a `File`
+in place of the in-memory `Cursor` below.
 
 ```rust
 use mzstd::framing::{
@@ -169,10 +172,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Resources are identified by zero-based `ResourceIndex`, independent of metadata
-names. A resource that references earlier dictionary content can require
-decoding its dependencies. A selected resource reader implements `Read`;
-the enclosing reader uses `Seek` to locate container content.
+A zero-based `ResourceIndex` identifies each resource, independent of metadata
+names. If a resource references earlier dictionary content, the decoder can also
+have to decode its dependencies. A selected resource reader implements `Read`. The
+enclosing reader uses `Seek` to locate container content.
+
 The final frame is a seek table in zstd’s `contrib/seekable_format` layout.
 See [indexed decoder mechanics](../architecture/framed-decoder.md).
 
@@ -180,11 +184,12 @@ See [indexed decoder mechanics](../architecture/framed-decoder.md).
 
 `FramingConfig` bounds encoder chunks, metadata, resource/chunk counts, and
 framing storage. `FramedDecodeConfig` / `FramedDecodeLimits` control decoder
-budgets; raw `DecoderConfig` limits apply within compressed resources.
-Choose limits for the workload before decoding untrusted containers.
+budgets. Raw `DecoderConfig` limits apply within compressed resources.
+Choose limits for the workload before you decode untrusted containers.
 
-For arriving input, `FramedDecompressor::start` exposes incremental events;
-`framed_reader` adapts a `BufRead` source. `InputMode::Auto` also accepts ordinary
-Zstandard frames; the default is `FramedOnly`. External dictionaries need a caller-supplied
-resolver. See [decoder APIs, limits, and events](../architecture/framed-decoder.md)
-and [dictionaries](dictionaries.md#framing-containers).
+For input that arrives in pieces, `FramedDecompressor::start` exposes incremental
+events. `framed_reader` adapts a `BufRead` source. The default input mode is
+`FramedOnly`. `InputMode::Auto` also accepts ordinary Zstandard frames. External
+dictionaries need a caller-supplied resolver. See
+[decoder APIs, limits, and events](../architecture/framed-decoder.md) and
+[dictionaries](dictionaries.md#framing-containers).

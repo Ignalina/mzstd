@@ -11,13 +11,14 @@
 | `huffman-stream-ends/min-3c67529f.zst` | 1,879 | `3d347d01a16dafc2d73652035117036f14c4f5e9d0ee18d5ee24155c50321fe5` | The same, from another find. |
 | `huffman-stream-ends/min-460c45ad.zst` | 3,787 | `97e8a85fedd8b4df7fb819954c3eda92b5b654a401fe70ab0a5f3960ab526fbb` | The same, from another find. |
 
-The `huffman-stream-ends` frames are single compressed blocks without a
-checksum whose four Huffman streams are not consumed exactly. zstd (1.5.7 and 1.6.0)
-accepts them through its fast four-stream decoder, which checks only the
-regenerated length; `tests/decoder_huffman_ends.rs` requires this decoder
-to produce the reference's bytes for them.
+Each `huffman-stream-ends` frame is a single compressed block without a checksum.
+Decoding does not consume its four Huffman streams exactly. zstd (1.5.7 and 1.6.0)
+accepts these frames through its fast four-stream decoder, which checks only the
+regenerated length. `tests/decoder_huffman_ends.rs` requires the mzstd decoder to
+produce the reference's bytes for them.
 
 `alice29.txt` is the real-world text of the
-[implementation comparison](../benchmarks/comparison/Cargo.toml): the `alice29`
-dataset as is, and `text-1m` repeated cyclically to 1 MiB. The same bytes back
-mbrotli's comparison, so the two projects' results describe one corpus.
+[implementation comparison](../benchmarks/comparison/Cargo.toml). The `alice29`
+dataset is the file as is, and `text-1m` is the file repeated cyclically to 1 MiB.
+mbrotli's comparison uses the same bytes, so the results of the two projects
+describe one corpus.

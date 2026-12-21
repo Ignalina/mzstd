@@ -1,25 +1,33 @@
 # Formal verification
 
-Machine-checked Lean 4 proofs that parts of the Rust implementation follow
-RFC 8878. The Rust source of selected items is translated into Lean by
-[Charon](https://github.com/AeneasVerif/charon) and
-[Aeneas](https://github.com/AeneasVerif/aeneas); hand-written theorems then
-prove properties of that translation against a transcription of the RFC.
+Machine-checked Lean 4 proofs show that parts of the Rust implementation follow
+RFC 8878. [Charon](https://github.com/AeneasVerif/charon) and
+[Aeneas](https://github.com/AeneasVerif/aeneas) translate the Rust source of
+selected items into Lean. Hand-written theorems then prove properties of that
+translation against a transcription of the RFC.
 
 The specification is the RFC, never the C library. The encoder's contract of
-byte identity with zstd 1.6.0 stays with the differential tests; the proofs
-show something different and independent of it: that what both sides of the
-codec compute is what RFC 8878 prescribes, that the encoder writes fields the
-RFC's decoding reads back to the values it meant, and that the translated
-code cannot panic or overflow on the inputs the specifications cover.
+byte identity with zstd 1.6.0 stays with the differential tests. The proofs
+show something different and independent of that contract:
 
-Today the proofs cover the frame and block headers (sections 3.1.1.1 and
-3.1.1.2), `Number_of_Sequences` and the two-bit modes (3.1.1.3.2.1), the
-literals length, match length and offset codes (3.1.1.3.2.1.1), the default
-distributions (3.1.1.3.2.2), the repeat offsets (3.1.1.5), the magic numbers
-(3.1.1, 3.1.2) and the FSE state transitions (4.1.1). This document describes
-what is verified, how the translation stays tied to the Rust code, what the
-proofs trust, and what is not covered.
+- What both sides of the codec compute is what RFC 8878 prescribes.
+- The encoder writes fields that the RFC's decoding reads back to the values
+  that the encoder meant.
+- The translated code cannot panic or overflow on the inputs that the
+  specifications cover.
+
+Today the proofs cover these parts of the RFC:
+
+- the frame and block headers (sections 3.1.1.1 and 3.1.1.2)
+- `Number_of_Sequences` and the two-bit modes (3.1.1.3.2.1)
+- the literals length, match length and offset codes (3.1.1.3.2.1.1)
+- the default distributions (3.1.1.3.2.2)
+- the repeat offsets (3.1.1.5)
+- the magic numbers (3.1.1, 3.1.2)
+- the FSE state transitions (4.1.1)
+
+This document describes what is verified, how the translation stays tied to the
+Rust code, what the proofs trust, and what is not covered.
 
 ## Ownership boundaries
 
@@ -27,13 +35,13 @@ proofs trust, and what is not covered.
 | --- | --- | --- |
 | `scripts/extract_lean.py` | hand-written | Pins the Aeneas release, lists the translated items, regenerates or checks the translation |
 | `verification/lean/Mzstd/Code/Types.lean`, `Code/Funs.lean` | generated, never edited | Aeneas translation of the listed Rust items |
-| `verification/lean/Mzstd/Code/FunsExternal.lean` | hand-written model | The one standard-library function the translation calls and the Aeneas library does not model, `<[T]>::first` |
+| `verification/lean/Mzstd/Code/FunsExternal.lean` | hand-written model | The one standard-library function that the translation calls and the Aeneas library does not model, `<[T]>::first` |
 | `verification/lean/Mzstd/Rfc.lean` | hand-written transcription | RFC 8878 as printed: header fields and formulas, code tables, default distributions, repeat offset rules, Table 21, with consistency checks |
 | `verification/lean/Mzstd/*.lean` (others) | hand-written proofs | Specifications of the generated functions, round-trip and uniqueness theorems, the axiom audit |
 | `verification/lean/lakefile.lean`, `lean-toolchain`, `lake-manifest.json` | hand-written pins | Lean 4.35.0 and the Aeneas Lean library at the same commit as the binaries |
 
 The Lean project is not part of the Cargo workspace and nothing in `src/` refers
-to it: no attribute, feature or dependency was added to the crate. Charon
+to it. No attribute, feature or dependency was added to the crate. Charon
 compiles the ordinary crate with its own nightly toolchain into
 `target/charon/`, so the stable build is untouched.
 
@@ -70,37 +78,41 @@ graph TD
 ## Translation
 
 `START` in the script names the items to translate, grouped by the RFC section
-they implement; Charon follows everything they call. `EXCLUDE` is empty: every
+they implement. Charon follows everything they call. `EXCLUDE` is empty: every
 item the list reaches translates.
 
-Aeneas runs with `-split-files`, writing the types to `Code/Types.lean` and the
-functions to `Code/Funs.lean`. Standard-library functions the Aeneas library
-has no model for land in a template of axioms; the script compares their names
-with `EXTERNALS` and fails if the set changes. Today there is one,
-`<[T]>::first`, modelled in `Code/FunsExternal.lean` as the head of the list.
-No axiom reaches the proofs.
+Aeneas runs with `-split-files`. It writes the types to `Code/Types.lean` and
+the functions to `Code/Funs.lean`. Some standard-library functions have no model
+in the Aeneas library. Those functions go into a template of axioms. The script
+compares their names with `EXTERNALS` and fails if the set changes. Today there
+is one, `<[T]>::first`, modelled in `Code/FunsExternal.lean` as the head of the
+list. No axiom reaches the proofs.
 
 Aeneas runs with `-loops-to-rec`. The translated code lives in Aeneas'
-`Result` monad: every `+`, `-`, `*`, shift, cast and index becomes an operation
+`Result` monad. Every `+`, `-`, `*`, shift, cast and index becomes an operation
 that fails on overflow, out-of-range shift or out-of-bounds index, exactly as a
 debug build panics. `wrapping_*` calls are modelled as wrapping. A proof that a
 function returns `ok` is therefore a proof that it cannot panic on those inputs.
 
-Aeneas records each item's source line range; the script strips the ranges and
-keeps the file name, so moving code without changing it leaves the
+Aeneas records each item's source line range. The script strips the ranges and
+keeps the file name. Thus moving code without changing it leaves the
 translation unchanged. `--check` regenerates into a temporary directory and
 fails on any difference.
 
 A few functions were reshaped so that they translate, without changing what
-they compute: `FrameHeader::parse` reads its fields by index instead of
-re-slicing in a branch and folding a reversed iterator (`read_le` is a `while`
-loop, the descriptor's field sizes and window formula are `dictionary_id_size`
-and `described_window_size`); `Number_of_Sequences` is read by
-`sequences::sequence_count` and written by `block::write_sequence_count`, out
-of `read_header` and the block compressor; the encoder's frame header is
-written by the free function `cctx::write_frame_header` from a
-`FrameHeaderFields` value. The unit and differential tests cover the
-refactored code as before.
+they compute:
+
+- `FrameHeader::parse` reads its fields by index. Before, it re-sliced in a
+  branch and folded a reversed iterator. `read_le` is a `while` loop. The
+  descriptor's field sizes and window formula are `dictionary_id_size` and
+  `described_window_size`.
+- `sequences::sequence_count` reads `Number_of_Sequences` and
+  `block::write_sequence_count` writes it. They were moved out of `read_header`
+  and the block compressor.
+- The free function `cctx::write_frame_header` writes the encoder's frame header
+  from a `FrameHeaderFields` value.
+
+The unit and differential tests cover the refactored code as before.
 
 ```mermaid
 flowchart TD
@@ -124,13 +136,13 @@ flowchart TD
 
 ## Specification
 
-`Mzstd/Rfc.lean` transcribes the RFC with natural numbers and lists, reading
+`Mzstd/Rfc.lean` transcribes the RFC with natural numbers and lists. It reads
 multi-byte fields with `le`, the RFC's little-endian convention. Nothing in it
 is derived from the Rust code or from zstd's C sources.
 
 | Definition | RFC 8878 |
 | --- | --- |
-| `magicNumber`, `skippableMagic` | 3.1.1 `0xFD2FB528`; 3.1.2 `0x184D2A50` to `0x184D2A5F` |
+| `magicNumber`, `skippableMagic` | 3.1.1: `0xFD2FB528`. 3.1.2: `0x184D2A50` to `0x184D2A5F` |
 | `fcsFlag`, `singleSegment`, `reservedBit`, `checksumFlag`, `didFlag` | 3.1.1.1.1, Table 3 |
 | `fcsFieldSize`, `didFieldSize`, `windowDescriptorSize`, `headerSize` | Tables 4 and 5, 3.1.1.1.2 |
 | `windowSize` | 3.1.1.1.2: `windowLog = 10 + Exponent`, `windowBase + (windowBase / 8) * Mantissa` |
@@ -141,30 +153,30 @@ is derived from the Rust code or from zstd's C sources.
 | `numberOfSequences` | 3.1.1.3.2.1 |
 | `literalsLengthCodes`, `matchLengthCodes`, `holds` | Tables 16 and 17 |
 | `offsetValue`, `offset` | 3.1.1.3.2.1.1: `(1 << offsetCode) + readNBits(offsetCode)`, minus 3 above 3 |
-| `literalsLengthDefault`, `matchLengthDefault`, `offsetDefault`, `points` | 3.1.1.3.2.2; 4.1.1 counts -1 as 1 |
+| `literalsLengthDefault`, `matchLengthDefault`, `offsetDefault`, `points` | 3.1.1.3.2.2. Section 4.1.1 counts -1 as 1 |
 | `initialRepeats`, `usedOffset`, `updateRepeats` | 3.1.1.5 |
 | `nextPowerOfTwo`, `fseState` | 4.1.1, Table 21 |
 
 The transcription checks itself, by `decide`:
 
-- each length code table is contiguous (every code starts where the previous
-  range ends) and spans the lengths the RFC states, 0 to 131071 and 3 to
-  131074;
-- each default distribution sums to its table size, counting -1 as 1, and the
-  offset default reaches 536,870,908;
-- `updateRepeats` reproduces Table 18 row by row and `fseState` reproduces
+- Each length code table is contiguous (every code starts where the previous
+  range ends). Each table spans the lengths that the RFC states, 0 to 131071 and
+  3 to 131074.
+- Each default distribution sums to its table size, counting -1 as 1. The
+  offset default reaches 536,870,908.
+- `updateRepeats` reproduces Table 18 row by row, and `fseState` reproduces
   Table 21.
 
-RFC 8878 prints the last two rows of Table 18 inconsistently with its own text
-(offset value 1 for the row that inserts `Repeated_Offset1 - 1`, and `3333`
-instead of `1111` in the last row). The current Zstandard format document
-corrects both; `updateRepeats` follows the prose, and the check uses the
+RFC 8878 prints the last two rows of Table 18 inconsistently with its own text.
+It prints offset value 1 for the row that inserts `Repeated_Offset1 - 1`, and
+`3333` instead of `1111` in the last row. The current Zstandard format document
+corrects both. `updateRepeats` follows the prose, and the check uses the
 corrected rows.
 
 ## Function specifications
 
-Each theorem is tagged `@[step]` and states, in the `f args ⦃ r => P r ⦄`
-form, that the generated function returns `ok r` (no panic, no overflow) and
+Each theorem is tagged `@[step]` and has the form `f args ⦃ r => P r ⦄`. It
+states that the generated function returns `ok r` (no panic, no overflow) and
 that `r` satisfies `P`.
 
 | Rust item | Preconditions | Result |
@@ -172,12 +184,12 @@ that `r` satisfies `P`.
 | `shared::format::highbit32` | `value ≠ 0` | `Nat.log 2 value` |
 | `shared::format` tables and constants | none | `LL_BITS`, `ML_BITS`, the three default distributions and their logs, `REP_START`, the magic numbers equal the RFC's |
 | `decompressor::core::sequences::LL_BASE`, `ML_BASE` | none | entry `c` is the RFC `Baseline` of code `c` (the loop computes the running sum of `2 ^ Number_of_Bits`) |
-| `decompressor::core::sequences::OF_BITS`, `OF_BASE` | none | `OF_BITS[c] = c`; for `c ≥ 2`, `OF_BASE[c] + extra = Offset_Value - 3`; entries 0 and 1 are 0 and 1 |
+| `decompressor::core::sequences::OF_BITS`, `OF_BASE` | none | `OF_BITS[c] = c`. For `c ≥ 2`, `OF_BASE[c] + extra = Offset_Value - 3`. Entries 0 and 1 are 0 and 1 |
 | `decompressor::core::literals::encoding_type` | none | the Table 15 mode of the two low bits |
 | `compressor::core::seq_store::ll_code` | `length ≤ 131071` | a code below 36 whose Table 16 range holds the length |
 | `compressor::core::seq_store::ml_code` | `ml_base ≤ 131071` | a code below 53 whose Table 17 range holds `ml_base + 3` |
 | `offset_to_offbase`, `repcode_to_offbase`, `offbase_is_repcode`, `offbase_to_offset` | no overflow | the offBase sum type is `Offset_Value`: an offset is stored plus 3, repeat codes 1 to 3 as themselves |
-| `compressor::core::seq_store::update_rep` | `off_base ≥ 1`; `Repeated_Offset1 ≥ 1` when it is decremented | `updateRepeats` of section 3.1.1.5 |
+| `compressor::core::seq_store::update_rep` | `off_base ≥ 1`, and `Repeated_Offset1 ≥ 1` when it is decremented | `updateRepeats` of section 3.1.1.5 |
 | `decompressor::core::fse::transition` | `table_log ≤ 15`, `1 ≤ p ≤ 2 ^ table_log`, `k < p`, counter `p + k` | `fseState table_log p k`, the pair of Table 21 |
 | `decompressor::core::block::BlockHeader::parse` | none | `BlockType` for the reserved type, `BlockSize` above `block_max`, otherwise the Table 9 fields |
 | `BlockHeader::content_size` | none | `blockContentSize`: one byte for RLE |
@@ -187,9 +199,9 @@ that `r` satisfies `P`.
 | `decompressor::core::frame::dictionary_id_size`, `described_window_size`, `header_size` | none | Table 5, the window formula, the header size |
 | `decompressor::core::frame::read_le` | at most 8 bytes | `le` of the bytes |
 | `decompressor::core::frame::FrameHeader::parse` | none | `Err(FrameHeader)` exactly when `parseFrameHeader` fails, otherwise its fields |
-| `compressor::core::cctx::write_frame_header` | 18 bytes of room, `10 ≤ window_log ≤ 31` | the magic number, then a header `parseFrameHeader` reads as the window, content size, dictionary ID and checksum flag the encoder asked for |
+| `compressor::core::cctx::write_frame_header` | 18 bytes of room, `10 ≤ window_log ≤ 31` | the magic number, then a header that `parseFrameHeader` reads as the window, content size, dictionary ID and checksum flag that the encoder asked for |
 
-All statements hold for both 32- and 64-bit `usize`: the proofs only use
+All statements hold for both 32- and 64-bit `usize`, because the proofs only use
 `32 ≤ System.Platform.numBits ≤ 64`.
 
 ## Headers
@@ -211,36 +223,46 @@ sequenceDiagram
     P-->>F: window = pledged if single segment else 2^window_log, content size, dictionary ID, checksum
 ```
 
-`FrameHeader.parse.spec` holds for every byte string: the result is
+`FrameHeader.parse.spec` holds for every byte string. The result is
 `Err(FrameHeader)` exactly when `parseFrameHeader` rejects the bytes, and the
-RFC's fields otherwise, so the parse cannot panic on any input.
-`write_frame_header_rfc` states the encoder side: with 18 bytes of room and
-`10 ≤ window_log ≤ 31` (no condition on the pledged size), it returns the end
-of the header, `4 < pos ≤ 18`; the first four bytes read little-endian are the
-magic number, `parseFrameHeader` of bytes `4..pos` is `declared header`, and
-the bytes past `pos` are untouched. `frame_header_round_trip` composes the two:
-the decoder's `FrameHeader::parse` of those bytes returns the declared fields.
+RFC's fields otherwise. Thus the parse cannot panic on any input.
 
-For the frame header the encoder writes the smallest `Dictionary_ID` field
-that holds the ID, the single-segment form when the declared size fits the
-window, and for the content size the one-byte form (single segment, below
-256), the two-byte form for 256 to 65791, four bytes up to `0xFFFFFFFE` and
-eight bytes above; each is a form RFC 8878 Table 7 allows. Its
-`Window_Descriptor` has mantissa 0 and the unused and reserved bits are 0.
+`write_frame_header_rfc` states the encoder side. Its conditions are 18 bytes of
+room and `10 ≤ window_log ≤ 31`. There is no condition on the pledged size.
+Under these conditions:
 
-`block_header_round_trip` states that for every `last`, every type other
-than the reserved one and every size up to `block_max` (and below `2^21`),
-`BlockHeader::parse` of the three bytes `write_block_header` wrote returns
-them. Block sizes are limited by the caller's `block_max`;
-`FrameDecoder::begin` sets it to `min(Window_Size, 128 KiB)`, which is section
-3.1.1.2.4's `Block_Maximum_Size`, but `begin` itself is not translated.
+- The function returns the end of the header, `4 < pos ≤ 18`.
+- The first four bytes read little-endian are the magic number.
+- `parseFrameHeader` of bytes `4..pos` is `declared header`.
+- The bytes past `pos` are untouched.
 
-`Number_of_Sequences` follows the same pattern: `write_sequence_count` writes
-the shortest of the three forms (`numberOfSequences_shortest`: no form the RFC
-reads gives the same count in fewer bytes) and `sequence_count` reads every
-form the RFC defines, so the decoder reads back the encoder's count and field
-size (`sequence_count_round_trip`). The rule that nothing may follow a section
-with no sequences is checked by `read_header`, which is not translated.
+`frame_header_round_trip` composes the two: the decoder's `FrameHeader::parse`
+of those bytes returns the declared fields.
+
+The encoder makes these choices for the frame header:
+
+- It writes the smallest `Dictionary_ID` field that holds the ID.
+- It writes the single-segment form when the declared size fits the window.
+- For the content size, it writes the one-byte form (single segment, below
+  256) or the two-byte form for 256 to 65791. It writes four bytes up to
+  `0xFFFFFFFE` and eight bytes above.
+
+Each is a form that RFC 8878 Table 7 allows. The encoder's `Window_Descriptor`
+has mantissa 0, and the unused and reserved bits are 0.
+
+`block_header_round_trip` states that `BlockHeader::parse` of the three bytes
+that `write_block_header` wrote returns the values that were written. The
+theorem holds for every `last`, every type other than the reserved one and every
+size up to `block_max` (and below `2^21`). The caller's `block_max` limits block
+sizes. `FrameDecoder::begin` sets it to `min(Window_Size, 128 KiB)`, which is
+section 3.1.1.2.4's `Block_Maximum_Size`, but `begin` itself is not translated.
+
+`Number_of_Sequences` follows the same pattern. `write_sequence_count` writes
+the shortest of the three forms. `numberOfSequences_shortest` states that no
+form the RFC reads gives the same count in fewer bytes. `sequence_count` reads
+every form the RFC defines. Thus the decoder reads back the encoder's count and
+field size (`sequence_count_round_trip`). `read_header`, which is not
+translated, checks the rule that nothing may follow a section with no sequences.
 
 ## Length and offset codes
 
@@ -255,26 +277,29 @@ flowchart TD
     Unique --> RT
 ```
 
-`literals_length_round_trip`: for every literals length up to 131071, the
-decoder's `LL_BASE` entry for the encoder's code is at most the length, the
-extra field `length - Baseline` fits in `LL_BITS` of that code, and no other
-code holds the length, so any encoder writes the same code.
+`literals_length_round_trip` holds for every literals length up to 131071. It
+states three facts:
+
+- The decoder's `LL_BASE` entry for the encoder's code is at most the length.
+- The extra field `length - Baseline` fits in `LL_BITS` of that code.
+- No other code holds the length, so any encoder writes the same code.
+
 `match_length_round_trip` says the same for match lengths 3 to 131074 through
 `ML_BASE` and `ML_BITS`.
 
-For offsets the decoder's tables give, for every code `c ≥ 2`,
-`OF_BASE[c] + extra = Offset_Value - 3`, the offset of section
+For offsets and every code `c ≥ 2`, the decoder's tables give
+`OF_BASE[c] + extra = Offset_Value - 3`. This is the offset of section
 3.1.1.3.2.1.1, with `OF_BITS[c] = c` extra bits. The encoder's offset code is
 `highbit32` of `Offset_Value` inside the sequence-code loop of
 `seq_store.rs`, which is not translated.
 
 ## Repeat offsets
 
-The encoder's "offBase" is `Offset_Value`: `offset_to_offbase` adds 3 and
-`offbase_to_offset` subtracts it, repeat codes 1 to 3 are themselves.
+The encoder's "offBase" is `Offset_Value`. `offset_to_offbase` adds 3, and
+`offbase_to_offset` subtracts it. Repeat codes 1 to 3 are themselves.
 `update_rep.spec` shows that the encoder's update after a sequence is
-`updateRepeats`, the RFC's rule, for every offset value and both cases of the
-literals length:
+`updateRepeats`, the RFC's rule. This holds for every offset value and both
+cases of the literals length:
 
 ```mermaid
 stateDiagram-v2
@@ -289,9 +314,9 @@ stateDiagram-v2
     Rotate: r1' = r3, r2' = r1, r3' = r2
 ```
 
-The only excluded input is decrementing a `Repeated_Offset1` of 0, which the
-Rust code does with a wrapping subtraction and which no stream reaches: the
-starting offsets are positive, every offset a sequence uses is, and the
+The only excluded input is decrementing a `Repeated_Offset1` of 0. The Rust code
+does this with a wrapping subtraction. No stream reaches this input, because the
+starting offsets are positive, every offset a sequence uses is positive, and the
 decoder rejects a zero offset. The decoder's own update runs inside the
 sequence loop of `decompressor/core/sequences.rs` and is not translated.
 
@@ -301,14 +326,16 @@ Section 4.1.1 assigns each state of a symbol with probability `p` (in natural
 order, `k = 0, 1, ...`) a `Number_of_Bits` and a `Baseline` (Table 21).
 `SeqTable::fill_rows` visits the cells in natural order with a per-symbol counter
 that starts at `p` and calls `transition(p + k, table_log)`.
-`transition.spec` proves that the result is `fseState table_log p k`. The
-proof goes through `fseState_eq`, which shows that the RFC's description by
-shares and doubled states is the closed form `Accuracy_Log - log2 (p + k)` bits
-and baseline `(p + k) * 2 ^ bits - 2 ^ Accuracy_Log`. A "less than 1" symbol
+`transition.spec` proves that the result is `fseState table_log p k`.
+
+The proof goes through `fseState_eq`. This theorem shows that a closed form
+equals the RFC's description by shares and doubled states. The closed form is
+`Accuracy_Log - log2 (p + k)` bits and baseline
+`(p + k) * 2 ^ bits - 2 ^ Accuracy_Log`. A "less than 1" symbol
 is the case `p = 1`: `Accuracy_Log` bits from baseline 0.
 
 `Mzstd/Audit.lean` checks with `#guard_msgs` that the headline theorems depend
-only on `propext`, `Classical.choice` and `Quot.sound`; a `sorry`,
+only on `propext`, `Classical.choice` and `Quot.sound`. A `sorry`,
 `native_decide` or new axiom fails `lake build`.
 
 ## Trusted base
@@ -316,31 +343,33 @@ only on `propext`, `Classical.choice` and `Quot.sound`; a `sorry`,
 A theorem here is a statement about the Rust code only if these hold:
 
 - Charon and Aeneas translate the MIR of the listed items faithfully, including
-  overflow, shift and cast semantics;
-- the Aeneas Lean models of the scalar and slice operations used
-  (`leading_zeros`, shifts, casts, `wrapping_sub`, `to_le_bytes`,
-  `from_le_bytes`, range indexing, `copy_from_slice`, `Option::ok_or`,
-  `Option::unwrap_or`) match Rust;
-- rustc's MIR for those items matches the code the release build runs (the
-  translation is of the nightly MIR Charon sees, without optimizations);
-- the model in `Code/FunsExternal.lean` of `<[T]>::first` matches the standard
-  library;
-- Lean's kernel and the three standard axioms;
+  overflow, shift and cast semantics.
+- The Aeneas Lean models of the scalar and slice operations used match Rust.
+  These operations are `leading_zeros`, shifts, casts, `wrapping_sub`,
+  `to_le_bytes`, `from_le_bytes`, range indexing, `copy_from_slice`,
+  `Option::ok_or` and `Option::unwrap_or`.
+- rustc's MIR for those items matches the code that the release build runs. The
+  translation is of the nightly MIR that Charon sees, without optimizations.
+- The model in `Code/FunsExternal.lean` of `<[T]>::first` matches the standard
+  library.
+- Lean's kernel and the three standard axioms hold.
 - `Mzstd/Rfc.lean` transcribes RFC 8878 correctly. It is short enough to read
-  against the RFC, quotes the sentence each definition encodes, and checks the
-  tables' contiguity and sums and the RFC's two worked examples.
+  against the RFC, and it quotes the sentence that each definition encodes. It
+  also checks the tables' contiguity and sums and the RFC's two worked examples.
 
 Finite facts (table contents, the 64- and 128-entry encoder code tables) are
-checked with `decide +kernel`, which the kernel evaluates; no `native_decide`
+checked with `decide +kernel`, which the kernel evaluates. No `native_decide`
 is used.
 
 Nothing relies on a hand-written restatement of the Rust code.
 
-A mutation check confirms the coupling: changing the `+ 256` of the two-byte
-`Frame_Content_Size` in `FrameHeader::parse` to `+ 255` makes
-`extract_lean.py --check` fail, and after regeneration
-`FrameHeader.parse.spec` no longer proves; changing `rep_code >= 2` to
-`rep_code > 2` in `update_rep` breaks `update_rep.spec`.
+A mutation check confirms the coupling with two changes:
+
+- In `FrameHeader::parse`, the `+ 256` of the two-byte `Frame_Content_Size`
+  becomes `+ 255`. This makes `extract_lean.py --check` fail, and after
+  regeneration `FrameHeader.parse.spec` no longer proves.
+- In `update_rep`, `rep_code >= 2` becomes `rep_code > 2`. This breaks
+  `update_rep.spec`.
 
 ## Checks
 
@@ -356,31 +385,32 @@ proofs check in under a minute once Mathlib's prebuilt cache is present.
 
 ### Inside the verified items
 
-Open RFC items are tracked in the [coverage checklist](#coverage-checklist);
-these are the limits of what is already proved.
+The [coverage checklist](#coverage-checklist) tracks open RFC items. The items
+below are the limits of what is already proved.
 
-- Callers are not translated. `FrameDecoder::begin`, which sets
-  `block_max = min(Window_Size, 128 KiB)` and checks the dictionary ID, the
-  stream state machine that reads the magic number and skippable frames, the
-  engine method that fills `FrameHeaderFields`, and the parallel compressor's
-  own frame header writer (`parallel::core`) are outside the proofs.
-- `SeqTable::fill_rows` and `spread`, which call `transition` with the counter
-  `p + k` and place the symbols with the section 4.1.1 step, use iterator
-  adapters and const generics and are not translated; their spread is checked
-  against Appendix A by unit tests.
+- Callers are not translated. These callers are outside the proofs:
+  - `FrameDecoder::begin`, which sets `block_max = min(Window_Size, 128 KiB)`
+    and checks the dictionary ID
+  - the stream state machine that reads the magic number and skippable frames
+  - the engine method that fills `FrameHeaderFields`
+  - the parallel compressor's own frame header writer (`parallel::core`)
+- `SeqTable::fill_rows` and `spread` use iterator adapters and const generics
+  and are not translated. They call `transition` with the counter `p + k` and
+  place the symbols with the section 4.1.1 step. Unit tests check their spread
+  against Appendix A.
 - The encoder's offset code (`highbit32(Offset_Value)`) and the decoder's
   repeat offset update both run inside sequence loops that are not
   translated.
-- Byte-for-byte agreement with zstd's C library is outside the proofs; it
+- Byte-for-byte agreement with zstd's C library is outside the proofs. It
   stays with the differential tests and fuzzing.
 
 ## Coverage checklist
 
-Progress against RFC 8878, ticked when an item's theorems build and pass the
-axiom audit. The RFC constrains the format and the decoder; the encoder only
-has to emit what that decoder accepts and reads back, so match finding, block
-splitting and cost models stay out of scope. Levels are ordered by cost; each
-later level builds on the earlier ones.
+This checklist shows progress against RFC 8878. An item is ticked when its
+theorems build and pass the axiom audit. The RFC constrains the format and the
+decoder. The encoder only has to emit what that decoder accepts and reads back.
+Thus match finding, block splitting and cost models stay out of scope. Levels
+are ordered by cost, and each later level builds on the earlier ones.
 
 ```mermaid
 graph TD
@@ -406,8 +436,8 @@ graph TD
 - [x] §3.1.1.3.1.1 and Table 15: two-bit block and mode types
   (`Tables.lean`).
 - [ ] §3.1.1.3.1.1 `Literals_Section_Header` size formats, both sides
-  (`literals.rs` on both sides; the decoder's is inline in a SIMD-generic
-  function).
+  (`literals.rs` on both sides). The decoder's is inline in a SIMD-generic
+  function.
 - [x] §3.1.1.3.2.1 `Number_of_Sequences`, both sides, round trip
   (`SequenceCount.lean`).
 - [ ] §3.1.1.3.2.1 `Symbol_Compression_Modes` reserved bits and the
@@ -442,9 +472,9 @@ graph TD
 
 ### Level 3: the decoder as a whole
 
-- [ ] A Lean reference decoder transcribing RFC 8878, compiled and used as a
-  second oracle beside C in the fuzz targets and tests: evidence rather than
-  proof, but independent of the C implementation.
+- [ ] A Lean reference decoder that transcribes RFC 8878, compiled and used as a
+  second oracle beside C in the fuzz targets and tests. It gives evidence rather
+  than proof, but it is independent of the C implementation.
 - [ ] A refinement proof that the baseline path of the Rust decoder computes
   the reference decoder's output for any chunking of the input. SIMD paths,
   which Aeneas cannot translate, stay with the differential tests, Miri and

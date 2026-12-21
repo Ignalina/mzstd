@@ -8,7 +8,7 @@ Recorded run: **long-20261112** (2026-11-12).
 ![Median decompression speed relative to C](charts/overview.svg)
 
 Each value is the median of C mean time / decoder mean time across all 8 datasets,
-equally weighted. Higher is faster; 1× matches C.
+equally weighted. Higher is faster, and 1× matches C.
 Levels are ordered by mzstd median speed / C. Medians do not imply statistical significance.
 
 Both decoders restore identical C-written frames. The level is an encoder setting,
@@ -42,7 +42,7 @@ so there is no decoder size ranking.
 | [16](l16.md) | 1.000× | 1.428× |
 | [4](l4.md) | 1.000× | 1.291× |
 
-Open a source level for all datasets, compressed/restored byte counts,
+Each source level page gives all datasets, compressed/restored byte counts,
 mean latency, confidence bounds and throughput. Measurements include cold construction,
 allocation, decoding and disposal. C receives the frame's declared output capacity.
 See the linked methodology for reproducible commands and the limits of this single-host comparison.

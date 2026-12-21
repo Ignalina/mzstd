@@ -1,8 +1,8 @@
 # Examples
 
-The recipes below include complete programs and round-trip assertions. Examples
-use the default `std`, compression, and decompression features unless stated
-otherwise. The documentation workflow compiles and runs their Rust code against
+The recipes below include complete programs and round-trip assertions. Unless
+stated otherwise, they use the default `std`, compression, and decompression
+features. The documentation workflow compiles and runs their Rust code against
 the current checkout.
 
 | Task | Recipe | Features / extra dependency |
@@ -14,9 +14,9 @@ the current checkout.
 | Decode untrusted input with limits | [Set limits for untrusted input](../decompression.md#set-limits-for-untrusted-input) | Default |
 | Compress small records with a dictionary | [Prepared dictionaries](../dictionaries.md#prepared-dictionaries) | Default |
 | Write a raw stream incrementally | [Stream through Write](../getting-started.md#stream-through-write) | Default |
-| Drive a raw or framed encoder with tiny buffers | [Sans I/O compression](../sans-io-compression.md) | Default; `framed` for frames |
-| Decode arriving chunks and resource events | [Sans I/O decompression](../sans-io-decompression.md) | Default; `framed` for frames |
-| Read or write raw, parallel, and framed streams | [Read / Write I/O](../io.md) | Default; `framed` for frames |
+| Drive a raw or framed encoder with tiny buffers | [Sans I/O compression](../sans-io-compression.md) | Default, plus `framed` for frames |
+| Decode arriving chunks and resource events | [Sans I/O decompression](../sans-io-decompression.md) | Default, plus `framed` for frames |
+| Read or write raw, parallel, and framed streams | [Read / Write I/O](../io.md) | Default, plus `framed` for frames |
 | Use scoped CPU workers | [Compressing a slice](../parallel.md#compressing-a-slice) | Default |
 | Reuse a Rayon thread pool | [Running tasks with Rayon](../parallel.md#running-tasks-with-rayon) | Default + `rayon` |
 | Stream through parallel workers | [Reader and writer adapters](../parallel.md#reader-and-writer-adapters) | Default |
@@ -42,9 +42,10 @@ cargo run --release --example profile_compressor -- testdata/alice29.txt
 
 See [benchmarking](../benchmarking.md) for profiling options and the C comparison.
 
-For a parallel batch, all taken tasks must run or be dropped before finalization.
-For a streaming adapter, keep workers running while the adapter blocks.
-For writers, finish each resource and the enclosing stream or container explicitly.
+- For a parallel batch, run or drop all taken tasks before finalization.
+- For a streaming adapter, keep workers running while the adapter blocks.
+- For writers, explicitly finish each resource and the enclosing stream or
+  container.
 
 ## Verify the documented recipes
 
@@ -52,10 +53,13 @@ For writers, finish each resource and the enclosing stream or container explicit
 python3 scripts/docs.py test-examples
 ```
 
-This creates a temporary Cargo consumer under `target/`, depends on the local
-crate with `framed` enabled and on Rayon, and runs each fenced Rust program
-from the recipe guides: getting started, configuration, buffers, decompression,
-streaming, parallel, frames, Sans I/O compression/decompression, the I/O
-guide, and dictionaries. It does not
-exercise the codec with `--all-features`, because that would also enable `no_std`
-and remove the std APIs these recipes demonstrate.
+This command creates a temporary Cargo consumer under `target/`. The consumer
+depends on Rayon and on the local crate with `framed` enabled. The command then
+runs each fenced Rust program from the recipe guides:
+
+- getting started, configuration, buffers, and decompression
+- streaming, parallel, and frames
+- Sans I/O compression/decompression, the I/O guide, and dictionaries
+
+The command does not exercise the codec with `--all-features`. That option would
+also enable `no_std` and remove the std APIs that these recipes demonstrate.

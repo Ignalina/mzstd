@@ -1,8 +1,8 @@
 # Sans I/O compression
 
 Use a session when your application owns the input/output buffers and decides
-when more bytes are available. Sessions perform no I/O. This works in a blocking
-loop, an async task, or a custom event loop without an I/O adapter.
+when more bytes are available. Sessions perform no I/O. Thus they work in a
+blocking loop, an async task, or a custom event loop without an I/O adapter.
 
 | Output format | Session entry point | Scheduling |
 | --- | --- | --- |
@@ -56,29 +56,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Always advance input by `consumed` and publish only `output[..produced]` before
-handling status. `NeedsOutput` requires output space and the unconsumed input
-suffix; reaching the end of the current input slice alone does not finish the
-stream.
+Before you handle the status, always advance input by `consumed` and publish only
+`output[..produced]`. `NeedsOutput` requires output space and the unconsumed input
+suffix. The end of the current input slice alone does not finish the stream.
 
 ## Flush and finish are different
 
 `Operation::Flush` makes accepted bytes decodable without ending the stream.
-Drain it to `NeedsInput` before changing operation or supplying new input.
-Flush boundaries can change output size and bytes. `End` ends the stream;
-while retrying it, keep the same operation and exact unconsumed input suffix.
+Drain it to `NeedsInput` before you change the operation or supply new input.
+Flush boundaries can change output size and bytes. `End` ends the stream. While you
+retry `End`, keep the same operation and the exact unconsumed input suffix.
 
 Use `InputSize::Exact` when the total input size is known. Otherwise use the
-default unknown size; the encoder uses streaming parameter resolution.
+default unknown size. The encoder then uses streaming parameter resolution.
 See [stream scheduling and identity](correctness.md#output-compatibility).
 
 ## Drive parallel input
 
 `ParallelCompressor::start(stream, window)` returns `(session, queue)`. Keep workers
 running the queue while you feed input and drain output. The session's `process`
-does not block: `ParallelEncoderStatus::Pending` means progress depends on tasks.
-Call `session.wait()` with independently runnable workers, or execute queued tasks
-yourself before waiting on a single thread.
+does not block. `ParallelEncoderStatus::Pending` means that progress depends on
+tasks. If independent workers run the tasks, call `session.wait()`. On a single
+thread, execute the queued tasks yourself before you wait.
 
 The [complete Sans I/O parallel example](parallel.md#streaming-input) handles
 all statuses and source chunks. Its window bounds queued, running, and
@@ -89,8 +88,8 @@ output matches a batch over the same input and segment configuration. See
 ## Drive a framed encoder
 
 Enable `framed`. Container `process` takes an output buffer and a
-`FramedEncodeOperation`; resource `process` takes payload, output, and an ordinary
-`Operation`. Finish the resource before finishing the container.
+`FramedEncodeOperation`. Resource `process` takes payload, output, and an ordinary
+`Operation`. Finish the resource before you finish the container.
 
 ```rust
 use mzstd::framing::{
@@ -156,17 +155,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The example marks the last nonempty chunk with `End`; for an empty resource,
-drive `resource.process(&[], output, Operation::End)` to `Finished` too.
-Metadata and new resource commands require previous container output to be
-drained; otherwise they return `OutputPending` without committing the command.
+The example marks the last nonempty chunk with `End`. For an empty resource, also
+drive `resource.process(&[], output, Operation::End)` to `Finished`.
+Drain previous container output before you send metadata or a new resource command.
+Otherwise the command returns `OutputPending` and does not take effect.
 See [resource lifecycles and metadata](frames.md).
 
 ## Ownership and cancellation
 
-Borrowed sessions exclusively borrow their codec owner. Dropping an unfinished
-session cancels it; dropping an unfinished framed resource abandons its container.
-A forgotten framed session requires owner `recover()`. No drop performs
+Borrowed sessions exclusively borrow their codec owner. If you drop an unfinished
+session, you cancel it. If you drop an unfinished framed resource, you abandon its
+container. A forgotten framed session requires owner `recover()`. No drop performs
 transport I/O.
-Owned session variants move the codec into the session when a lifetime-free
-holder fits your application better. See [owned sessions](../architecture/compressor.md).
+
+Owned session variants move the codec into the session. Use them when a holder
+without a lifetime fits your application better. See
+[owned sessions](../architecture/compressor.md).

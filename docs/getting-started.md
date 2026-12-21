@@ -1,7 +1,7 @@
 # Getting started
 
 Build a complete round trip, then choose the API that fits your application.
-Requires **Rust 1.89+**.
+mzstd requires **Rust 1.89+**.
 
 ## Install
 
@@ -48,16 +48,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 cargo run --release
 ```
 
-Choose the level explicitly: the default is **level 3**. Higher positive levels spend
-more CPU searching for compression opportunities. Compare speed and output size
-on your data; [the benchmark pages](benchmarks/README.md) show how results vary
-with input and level.
+Choose the level explicitly. The default is **level 3**. Higher positive levels use
+more CPU time to search for compression opportunities. Compare speed and output
+size on your data. [The benchmark pages](benchmarks/README.md) show how results
+vary with input and level.
 
 ## Reuse the workspace and output
 
 A codec retains working memory between calls. `compress_into` appends a stream
-and returns its range; clear the destination when you want to reuse it for a
-new payload.
+and returns its range. To reuse the destination for a new payload, clear it.
 
 ```rust
 use mzstd::{Compressor, Decompressor, EncoderConfig, Level};
@@ -76,8 +75,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-See [retention policies](memory.md#reusing-memory) to control which workspace
-allocations remain after an operation. Caller output capacity is separate.
+To control which workspace allocations remain after an operation, see
+[retention policies](memory.md#reusing-memory). Caller output capacity is separate.
 
 ## Stream through `Write`
 
@@ -105,15 +104,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-For a retryable sink failure, `FinishError::into_parts` returns the error and
-writer. `into_error` discards the writer, as this in-memory example does.
+For a retryable sink failure, `FinishError::into_parts` returns the error and the
+writer. `into_error` discards the writer. This in-memory example uses `into_error`.
 The [streaming guide](streaming.md) explains completion,
 backpressure, reader read-ahead, and direct sessions.
 
 ## Choose features
 
 The default features enable `std` and both codecs. To build only one codec,
-drop std, or enable framing containers, see
+remove std, or enable framing containers, see
 [Cargo features](configuration.md#cargo-features).
 
 ## Next steps

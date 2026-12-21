@@ -25,8 +25,8 @@ across payloads when allocation reuse matters.
 `ParallelCompressor` (in `mzstd::compressor::parallel`) is a separate execution
 strategy for compression: it splits one frame into independent segments and
 hands them to your executor as tasks. The library does not create a thread
-pool. The output is a valid Zstandard frame, decoded by the ordinary
-`Decompressor`. Requires `std`.
+pool. The output is a valid Zstandard frame that the ordinary `Decompressor`
+decodes. Parallel compression requires `std`.
 
 | I/O shape | Entry point |
 | --- | --- |
@@ -56,17 +56,20 @@ staging, and streaming.
 
 ## Errors
 
-`ConfigError` covers encoder configuration, `DecodeConfigError` decoder limits,
-`DictionaryError` dictionary preparation, and `EncodeError` / `DecodeError`
-codec failures. Failed decoder calls report exact progress in `DecodeFailure`;
-output delivered before final validation can be partial. I/O adapters return
-`std::io::Error`, with the codec error as its source.
+- `ConfigError` covers encoder configuration.
+- `DecodeConfigError` covers decoder limits.
+- `DictionaryError` covers dictionary preparation.
+- `EncodeError` / `DecodeError` cover codec failures.
+
+Failed decoder calls report exact progress in `DecodeFailure`. Output delivered
+before final validation can be partial. I/O adapters return `std::io::Error`, with
+the codec error as its source.
 
 ## Reference
 
 - [API reference on docs.rs](https://docs.rs/mzstd)
 - [Compatibility and validation](correctness.md): what is byte-identical to
-  zstd 1.6.0, and how it is checked
+  zstd 1.6.0, and how the project checks it
 - [Benchmark results](benchmarks/README.md) for every measured level, with raw data
 - [Architecture](../architecture/README.md): how the implementation works
 - [Development](development.md) and [benchmarking](benchmarking.md) for

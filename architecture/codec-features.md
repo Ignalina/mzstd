@@ -28,17 +28,17 @@ flowchart TD
 
 | Feature | Effect |
 | --- | --- |
-| `compression` | `mzstd::compressor` and its root re-exports. Pulls in `branches` (with only its `prefetch` feature, plus `std` under `std`) for the safe `prefetch_read_data` hints of the row match finder and of the fast and dfast loops: inline assembly inside that crate on x86 with SSE and on aarch64, a no-op elsewhere, so mzstd itself stays `forbid(unsafe_code)`. The row match finder's NEON tag mask is a `fearless_simd::kernel!`: its intrinsics are safe calls in NEON's feature context, and the one `unsafe` call that establishes that context is inside the macro's audited expansion in `fearless_simd`, not in mzstd's source. |
-| `decompression` | `mzstd::decompressor` and its root re-exports, and `mzstd::dictionary::{DecodeDictionary, DictionaryRef}`. Pulls in `borrowed-buf`, through which `decompress_to_uninit` zeroes its destination just ahead of the decoder without `unsafe`, and `branches`, whose safe `prefetch_write_data` hint the literal loops issue for the next block's output. |
+| `compression` | `mzstd::compressor` and its root re-exports. Pulls in `branches` (with only its `prefetch` feature, plus `std` under `std`) for the safe `prefetch_read_data` hints. The row match finder and the fast and dfast loops use these hints. They are inline assembly inside the `branches` crate on x86 with SSE and on aarch64, and a no-op elsewhere, so mzstd itself stays `forbid(unsafe_code)`. The row match finder's NEON tag mask is a `fearless_simd::kernel!`. Its intrinsics are safe calls in NEON's feature context. The one `unsafe` call that establishes that context is inside the macro's audited expansion in `fearless_simd`, not in mzstd's source. |
+| `decompression` | `mzstd::decompressor` and its root re-exports, and `mzstd::dictionary::{DecodeDictionary, DictionaryRef}`. Pulls in `borrowed-buf`, through which `decompress_to_uninit` zeroes its destination just ahead of the decoder without `unsafe`. Also pulls in `branches`, whose safe `prefetch_write_data` hint the literal loops issue for the next block's output. |
 | `std` | `std::error::Error` for every error type, plus, unless `no_std` is also set, `mzstd::io` (reader and writer adapters, `FinishError`) and `compressor::parallel`. |
-| `no_std` | `#![no_std]` with `alloc`; it wins over `std`, so `--all-features` builds the alloc-only crate. One-shot calls, sessions, owned sessions and retention remain. `Backend::default()` is then the compile-time baseline level instead of the detected one. |
-| `framed` | `mzstd::framing` with either codec: its neutral types always; `FramedCompressor` and its sessions with `compression`; `FramedDecompressor` and its sessions with `decompression`. `FramedWriter`, `ResourceWriter`, `FramedEncoderReader`, `FramedReader` and `FramedSeekReader` also need std (not `no_std`). Enables no codec by itself and adds no dependency. |
-| `hotpath`, `hotpath-cpu`, `hotpath-alloc`, `hotpath-callgrind`, `hotpath-cloud` | Turn on the `hotpath::measure` anchors at stage boundaries (one-shot compression, frame chunks, sequence building, entropy coding, LDM, parallel segments, and the decoder's frame, block, literal, Huffman and sequence stages). `hotpath-cpu` and `hotpath-alloc` add CPU and allocation metrics, `hotpath-callgrind` adds Valgrind Callgrind instruction counts per anchor (merged into a native report named by `HOTPATH_MERGE_REPORT`), and `hotpath-cloud` lets the report be uploaded to hotpath Cloud. `examples/profile_compressor.rs` (needs `compression`) carries `#[hotpath::main]`. Ignored with `no_std`, but the dependency stays in the graph, so bare-metal builds must omit every `hotpath*` feature. |
+| `no_std` | `#![no_std]` with `alloc`. It wins over `std`, so `--all-features` builds the alloc-only crate. One-shot calls, sessions, owned sessions and retention remain. `Backend::default()` is then the compile-time baseline level instead of the detected one. |
+| `framed` | `mzstd::framing` with either codec. Its neutral types are always present. `FramedCompressor` and its sessions come with `compression`. `FramedDecompressor` and its sessions come with `decompression`. `FramedWriter`, `ResourceWriter`, `FramedEncoderReader`, `FramedReader` and `FramedSeekReader` also need std (not `no_std`). Enables no codec by itself and adds no dependency. |
+| `hotpath`, `hotpath-cpu`, `hotpath-alloc`, `hotpath-callgrind`, `hotpath-cloud` | Turn on the `hotpath::measure` anchors at stage boundaries. The encoder stages are one-shot compression, frame chunks, sequence building, entropy coding, LDM and parallel segments. The decoder stages are frame, block, literal, Huffman and sequence. `hotpath-cpu` and `hotpath-alloc` add CPU and allocation metrics. `hotpath-callgrind` adds Valgrind Callgrind instruction counts per anchor (merged into a native report named by `HOTPATH_MERGE_REPORT`). `hotpath-cloud` lets the report be uploaded to hotpath Cloud. `examples/profile_compressor.rs` (needs `compression`) carries `#[hotpath::main]`. Ignored with `no_std`, but the dependency stays in the graph, so bare-metal builds must omit every `hotpath*` feature. |
 
-With neither codec enabled, the crate exposes nothing; `backend`,
+With neither codec enabled, the crate exposes nothing. `backend`,
 `retention`, `shared`, `dictionary` (its content type, ID and error) and
 `io` exist only when at least one codec does.
-Either codec pulls in `fearless_simd`; development builds enable its
+Either codec pulls in `fearless_simd`. Development builds enable its
 `force_support_fallback` so unit tests can run the scalar level
 (`Backend::SCALAR`, test-only) on every host.
 
@@ -78,12 +78,12 @@ flowchart TD
 
 Clippy is clean with `-D warnings` for each of these configurations:
 
-- `--all-features` (alloc only), and the default features;
-- `std,compression` and `std,decompression`;
-- `no_std,compression` and `no_std,decompression`;
-- no codec at all;
+- `--all-features` (alloc only), and the default features
+- `std,compression` and `std,decompression`
+- `no_std,compression` and `no_std,decompression`
+- no codec at all
 - `std,compression,framed`, `std,decompression,framed`,
-  `no_std,compression,framed` and `no_std,decompression,framed`.
+  `no_std,compression,framed` and `no_std,decompression,framed`
 
 `cargo doc` is clean in each configuration under
 `deny(rustdoc::broken_intra_doc_links)`. That works because the crate

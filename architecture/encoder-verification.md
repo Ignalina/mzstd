@@ -1,8 +1,8 @@
 # Encoder verification
 
-The encoder's contract is byte identity with zstd 1.6.0. The reference is
-built from the vendored submodule by `zstd-ffi` and is used only in tests,
-benchmarks and fuzzing. `zstd_ffi::oracle` wraps it in safe functions, and
+The encoder's contract is byte identity with zstd 1.6.0. `zstd-ffi` builds the
+reference from the vendored submodule, and only tests, benchmarks and fuzzing
+use it. `zstd_ffi::oracle` wraps it in safe functions, and
 `zstd_ffi::corpus` generates reproducible inputs.
 
 ```mermaid
@@ -33,14 +33,14 @@ flowchart LR
 | Suite | What it establishes |
 | --- | --- |
 | `core::tests` | Levels 1 to 22 and -1, -2, -5, -100 and -131072 on the standard corpus match `ZSTD_compress2`. This exercises the pre-splitter, the post splitter, btultra2's first-block pass, and RLE and raw blocks. |
-| `core::advanced_tests` | Random advanced configurations match (300 per release run; `MZSTD_CASES` and `MZSTD_SEED` widen and vary the run): window, hash, chain and search logs, minimum match, target length, strategy, LDM parameters, frame flags. Also LDM sequences cut at block boundaries. |
-| `core::stream_tests` | Streams match `ZSTD_compressStream2` for random chunk and flush schedules, pledged sizes, windows that wrap (extDict), and small windows that select every hash-chain and binary-tree extDict finder. |
+| `core::advanced_tests` | Random advanced configurations match (300 per release run). `MZSTD_CASES` and `MZSTD_SEED` widen and vary the run. The configurations vary window, hash, chain and search logs, minimum match, target length, strategy, LDM parameters and frame flags. The suite also covers LDM sequences cut at block boundaries. |
+| `core::stream_tests` | Streams match `ZSTD_compressStream2` for random chunk and flush schedules, pledged sizes and windows that wrap (extDict). They also match for small windows that select every hash-chain and binary-tree extDict finder. |
 | Stage unit tests | Histogram, FSE and Huffman tables, the bit writer, sequence codes, parameter tables and bounds, window updates and overflow correction, index reduction, and frame header layout. |
 | `tests/compressor_identity.rs` | The public API produces the reference's bytes for one-shot calls and sessions, including `Compressor::default`. |
-| `tests/parallel.rs` | Parallel frames decode and do not depend on the task count or order; batch task failures, abandonment and leaks. |
-| `tests/parallel_stream.rs` | Parallel sessions: byte identity with the batch for any chunking and window, the serial fallback, windows, ordered delivery, flushes, declared sizes, closed queues, abandoned tasks, `process_uninit` and the owned session. |
+| `tests/parallel.rs` | Parallel frames decode and do not depend on the task count or order. The suite also covers batch task failures, abandonment and leaks. |
+| `tests/parallel_stream.rs` | Parallel sessions: byte identity with the batch for any chunking and window. The suite also covers the serial fallback, windows, ordered delivery, flushes, declared sizes, closed queues, abandoned tasks, `process_uninit` and the owned session. |
 | `tests/parallel_io.rs` | `ParallelEncoderWriter` and `ParallelEncoderReader`: batch identity, flushes, short and refusing sinks, `FinishError` retries, source failures, closed queues and `into_parts`. |
-| `zstd-ffi/tests/reuse_probe.rs` | A reused reference context writes the same frames as a fresh one, which justifies comparing a reused mzstd engine against fresh reference calls. |
+| `zstd-ffi/tests/reuse_probe.rs` | A reused reference context writes the same frames as a fresh one. This result justifies comparing a reused mzstd engine against fresh reference calls. |
 | `mzstd-ffi/tests/c_abi.rs` | The C ABI matches `ZSTD_compress`, including short destinations. |
 | fuzz targets | See [fuzzing](fuzzing.md). |
 
@@ -48,9 +48,10 @@ flowchart LR
 
 The oracle is whatever `zstd-ffi/vendor/zstd` pins (`zstd_ffi::UPSTREAM_VERSION`,
 checked by `ZSTD_versionNumber` in `zstd-ffi/tests/smoke.rs`). The move from
-1.5.7 to 1.6.0 changed single-threaded output in these places, each ported
-and covered by a test that fails against the old behaviour (the last row is a
-reference fix that mzstd already matched):
+1.5.7 to 1.6.0 changed single-threaded output in the places that this table
+lists. Each change is ported and covered by a test that fails against the old
+behaviour. The exception is the last row, a reference fix that mzstd already
+matched:
 
 | 1.6.0 change | Frames affected | mzstd | Test |
 | --- | --- | --- | --- |
@@ -63,22 +64,29 @@ reference fix that mzstd already matched):
 | chunk long length bound `< end` | none (code one past the chunk) | `SeqStore::chunk` | `split_block::tests::chunks_keep_a_long_length_only_inside_their_range` |
 | sub-block writers check the room left (#4981) | `targetCBlockSize` into a destination smaller than the frame: 1.5.7 wrote past it, 1.6.0 fails or stores the block | already `superblock` (no change) | `compressor_target_block::capacities_the_reference_overran_fail_with_output_too_small`, `oracle_capacity_overrun` |
 
-The rest of 1.6.0's `lib/compress` changes are multithreading, the
-sequence-producer and `compressSequences*` APIs (not ported), memory
-estimates, error checks for inputs mzstd's API cannot form, and SIMD
-(SVE2, NEON, RVV) kernels whose results equal the scalar ones.
+The rest of 1.6.0's `lib/compress` changes are:
+
+- multithreading
+- the sequence-producer and `compressSequences*` APIs (not ported)
+- memory estimates
+- error checks for inputs mzstd's API cannot form
+- SIMD (SVE2, NEON, RVV) kernels whose results equal the scalar ones
 
 ## Overflow correction mode
 
 Index overflow correction normally needs gigabytes of input. Building with
 `MZSTD_OVERFLOW_CORRECT_FREQUENTLY=1` makes both sides run it as early as
-possible: mzstd through `window::OVERFLOW_CORRECT_FREQUENTLY`, and the C
-library through `ZSTD_WINDOW_OVERFLOW_CORRECT_FREQUENTLY`, which zstd-ffi's
-build script sets from the same variable. A fuzzing toolchain's
-`-DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION` does not turn it on, because
-the build script undefines that macro in the oracle (see
-[fuzzing](fuzzing.md#the-oracle-build-under-fuzzing-toolchains)). The same
-differential suites then cover the correction path:
+possible:
+
+- mzstd uses `window::OVERFLOW_CORRECT_FREQUENTLY`.
+- The C library uses `ZSTD_WINDOW_OVERFLOW_CORRECT_FREQUENTLY`, which
+  zstd-ffi's build script sets from the same variable.
+
+A fuzzing toolchain's `-DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION` does not turn
+the correction on, because the build script undefines that macro in the oracle
+(see [fuzzing](fuzzing.md#the-oracle-build-under-fuzzing-toolchains)). With
+`MZSTD_OVERFLOW_CORRECT_FREQUENTLY=1`, the same differential suites cover the
+correction path:
 
 ```sh
 MZSTD_OVERFLOW_CORRECT_FREQUENTLY=1 CARGO_TARGET_DIR=target-ocf \
@@ -103,18 +111,24 @@ public functions as missed even though tests call them.
 
 zstd 1.5.7 did not always stay inside the destination of a one-shot call.
 With `ZSTD_c_targetCBlockSize`, `ZSTD_compress2` compresses straight into
-the caller's buffer, and the sub-block writer copied the Huffman and FSE
-table descriptions without checking the room left; the writers after it
-then saw a wrapped-around capacity. zstd 1.6.0 checks the room before each
-copy (#4981) and returns `dstSize_tooSmall`, which
-`ZSTD_compressBlock_targetCBlockSize_body` turns into a stored block or a
-failure, as mzstd's `superblock` always did. `oracle::compress2_capacity` still
-allocates the capacity plus a guard band of `ZSTD_compressBound(len)` and
-one block, fills it with a marker byte, passes only the capacity to the
-reference, and reports `CAPACITY_OVERRUN` when the band changed or the
-reported size exceeds the capacity. Streaming calls are not affected: the
-reference compresses into its own buffer unless the room left covers
-`ZSTD_compressBound` of the input.
+the caller's buffer. In 1.5.7 the sub-block writer copied the Huffman and FSE
+table descriptions without checking the room left. The writers after it
+then saw a wrapped-around capacity.
+
+zstd 1.6.0 checks the room before each copy (#4981) and returns
+`dstSize_tooSmall`. `ZSTD_compressBlock_targetCBlockSize_body` turns this error
+into a stored block or a failure, as mzstd's `superblock` always did.
+
+`oracle::compress2_capacity` still guards against an overrun:
+
+- It allocates the capacity plus a guard band of `ZSTD_compressBound(len)` and
+  one block, and fills it with a marker byte.
+- It passes only the capacity to the reference.
+- It reports `CAPACITY_OVERRUN` when the band changed or the reported size
+  exceeds the capacity.
+
+Streaming calls are not affected. The reference compresses into its own buffer
+unless the room left covers `ZSTD_compressBound` of the input.
 
 ```mermaid
 flowchart TD
@@ -127,13 +141,13 @@ flowchart TD
     F -->|no| H["Ok(frame)"]
 ```
 
-mzstd never writes past its destination. At every capacity 1.5.7 overran
-it returns `EncodeError::OutputTooSmall`, and 1.6.0 now fails there too, so
-the two agree at every capacity and no capacity overruns
-(`tests/compressor_target_block.rs`,
-`capacities_the_reference_overran_fail_with_output_too_small`, and
-`zstd-ffi/tests/oracle_capacity_overrun.rs`). The comparisons still treat
-an overrun as the reference failing, so a regression in the reference shows
+mzstd never writes past its destination. At every capacity 1.5.7 overran,
+mzstd returns `EncodeError::OutputTooSmall`. 1.6.0 now fails there too, so
+mzstd and 1.6.0 agree at every capacity and no capacity overruns. The tests are
+`capacities_the_reference_overran_fail_with_output_too_small` in
+`tests/compressor_target_block.rs`, and
+`zstd-ffi/tests/oracle_capacity_overrun.rs`. The comparisons still treat
+an overrun as the reference failing. Thus a regression in the reference shows
 up as a test failure rather than heap corruption.
 
 ## Known gaps
@@ -145,8 +159,8 @@ up as a test failure rather than heap corruption.
 
 ## OpenZL integration
 
-`tests/openzl_binding.rs` compares the calls OpenZL's zstd node makes
-(magicless frames, parameters by ID, the per-element flush stream, referenced
-`ZSTD_CDict`s, `ZSTD_getCParams`, `ZSTD_compressBound`) with the oracle shim
-`mzstd_shim_openzl_encode` byte for byte; see
+`tests/openzl_binding.rs` compares the calls OpenZL's zstd node makes with the
+oracle shim `mzstd_shim_openzl_encode` byte for byte. The calls are magicless
+frames, parameters by ID, the per-element flush stream, referenced
+`ZSTD_CDict`s, `ZSTD_getCParams` and `ZSTD_compressBound`. See
 [OpenZL integration](openzl-integration.md#verification).

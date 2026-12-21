@@ -2,7 +2,7 @@
 
 The repository publishes a static **mdBook** through GitHub Pages. The book
 contains every Markdown page and associated asset in `docs/` and `architecture/`.
-These directories remain the canonical sources; generated book sources, Mermaid
+These directories remain the canonical sources. Generated book sources, Mermaid
 assets, consumer examples, and HTML are local artifacts under ignored `target/`.
 
 ## Modules and ownership
@@ -26,10 +26,13 @@ The root `book.toml` owns renderer, theme, search, folding, output path, and
 Mermaid preprocessor settings. `book-theme/custom.css` overrides the palette of
 mdBook's `light` and `navy` themes and styles tables, the sidebar and the
 landing page. `book-theme/diagram-zoom.js` moves a rendered Mermaid SVG into a
-modal dialog at its natural size and returns it to its page position on close;
-it borrows the node because Mermaid scopes diagram styles by the SVG's id. Search, keyboard navigation,
-theme selection, Rust syntax highlighting, and code copying come from mdBook.
-Rust playground execution is disabled because its environment lacks mzstd.
+modal dialog at its natural size and returns it to its page position on close.
+The script borrows the node because Mermaid scopes diagram styles by the SVG's
+id.
+
+Search, keyboard navigation, theme selection, Rust syntax highlighting, and code
+copying come from mdBook. Rust playground execution is disabled because its
+environment lacks mzstd.
 
 `scripts/docs.py` has five repository-local entry points:
 
@@ -58,38 +61,49 @@ flowchart TD
     Validate --> Artifact[Publishable static directory]
 ```
 
-The generated `SUMMARY.md` has five parts: **Start here** (getting started,
-the API chooser in `docs/README.md`, examples), **Guides**, **Performance and
-correctness**, **How it works**, and **Contributing**. `GUIDE_PARTS` and
-`CONTRIBUTING` in `scripts/docs.py` hold the curated order; a tuple nests its
-tail under its first page, as the I/O and Sans I/O guides nest under streaming.
-Benchmark level pages nest two levels below the results index. `book.toml`
-folds every nested level, so the sidebar opens with top-level chapters only and
-mdBook expands the branch of the current page.
+The generated `SUMMARY.md` has five parts:
+
+- **Start here** (getting started, the API chooser in `docs/README.md`,
+  examples)
+- **Guides**
+- **Performance and correctness**
+- **How it works**
+- **Contributing**
+
+`GUIDE_PARTS` and `CONTRIBUTING` in `scripts/docs.py` hold the curated order. A
+tuple nests its tail under its first page, as the I/O and Sans I/O guides nest
+under streaming. Benchmark level pages nest two levels below the results index.
+`book.toml` folds every nested level, so the sidebar opens with top-level
+chapters only and mdBook expands the branch of the current page.
 
 Architecture chapters follow the section headings and specification tables in
 `architecture/README.md`. For each `##` section that contains a specification
 table, preparation writes a generated landing page
-`architecture/sections/<slug>.md` holding that section's text, with links
-rewritten for its location, and nests the section's specifications under it.
-These are the only published pages without a canonical source file. Unindexed
-architecture Markdown fails preparation. New guide pages are appended to
-**Guides** automatically. No source guide or specification is excluded merely
+`architecture/sections/<slug>.md`. This page holds that section's text, with
+links rewritten for its location. Preparation nests the section's specifications
+under the landing page. The landing pages are the only published pages without a
+canonical source file.
+
+Unindexed architecture Markdown fails preparation. New guide pages are appended
+to **Guides** automatically. No source guide or specification is excluded merely
 because it has no manually configured navigation entry.
 
-Preparation preserves fenced code. Relative links to files outside the published
-directories are checked for existence and rewritten to GitHub `blob` or `tree`
-URLs. Staging maps README pages to `index.md` and the introduction to the root
-`index.md`, adjusting relative links and summary entries to their final locations.
-CSV, JSON, and SVG assets retain their source directory layout. All generated
-HTML local destinations and fragments are checked after rendering. The root
-`README.md` is not published, but it links into the site: the same check
-resolves each of its `https://m-compressors.github.io/mzstd/` URLs, with its
-fragment, against the built HTML.
+Preparation preserves fenced code. It checks that the targets of relative links
+to files outside the published directories exist, and rewrites these links to
+GitHub `blob` or `tree` URLs. Staging maps README pages to `index.md` and the
+introduction to the root `index.md`, and adjusts relative links and summary
+entries to their final locations. CSV, JSON, and SVG assets retain their source
+directory layout.
+
+All generated HTML local destinations and fragments are checked after rendering.
+The root `README.md` is not published, but it links into the site. The same
+check resolves each of its `https://m-compressors.github.io/mzstd/` URLs, with
+its fragment, against the built HTML.
 
 The preprocessor's `install` command writes bundled Mermaid assets into a small
-generated book under `target/book-assets/`; the real book references those files.
-The site needs no runtime CDN, Node package manager, or application server.
+generated book under `target/book-assets/`. The real book references those
+files. The site needs no runtime CDN, Node package manager, or application
+server.
 
 ## Navigation
 
@@ -131,18 +145,29 @@ sequenceDiagram
     end
 ```
 
-Recipes in the guides listed in `RECIPES` (getting started, configuration,
-buffers, decompression, streaming, parallel, frames, Sans I/O
-compression/decompression, the I/O guide, and dictionaries) are complete Rust
-programs. `test-examples` generates a separate package beneath
-`target/book-examples/`, enables default std codecs plus `framed`, and adds
-Rayon. It runs each binary and propagates build or assertion failures. It does
-not change the workspace, public codec APIs, state machines, SIMD dispatch, or
-error propagation; normal codec tests remain separate.
+The recipes in the guides listed in `RECIPES` are complete Rust programs. These
+guides are:
+
+- getting started
+- configuration
+- buffers
+- decompression
+- streaming
+- parallel
+- frames
+- Sans I/O compression/decompression
+- the I/O guide
+- dictionaries
+
+`test-examples` generates a separate package beneath `target/book-examples/`,
+enables default std codecs plus `framed`, and adds Rayon. It runs each binary
+and propagates build or assertion failures. It does not change the workspace,
+public codec APIs, state machines, SIMD dispatch, or error propagation. Normal
+codec tests remain separate.
 
 `.github/workflows/pages.yml` runs source and recipe checks on matching pull
 requests, `main` pushes, and manual dispatch. Only its deployment job has
-`pages: write` and `id-token: write`; pull requests cannot deploy. The
+`pages: write` and `id-token: write`. Pull requests cannot deploy. The
 `github-pages` environment records the deployed URL. Deployment is serialized
 and the output is hosted at `https://m-compressors.github.io/mzstd/`.
 
@@ -154,7 +179,7 @@ and the output is hosted at `https://m-compressors.github.io/mzstd/`.
   sources so preparation runs again.
 - The checker validates local destinations and anchors, not external network
   URLs or Mermaid syntax. Browser QA is needed for rendered diagrams.
-- The diagram dialog and theme have no automated test; they were checked in a
+- The diagram dialog and theme have no automated test. They were checked in a
   desktop browser in the light and navy themes.
 - Recipe validation covers the guides in `RECIPES`, not every historical code
   fragment in the implementation specifications.

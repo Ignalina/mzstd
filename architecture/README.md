@@ -5,7 +5,7 @@ ownership boundaries, public APIs, data flow, state machines, errors and known
 gaps. `zstd-ffi/vendor/zstd` (zstd v1.6.0) is the reference implementation,
 and [`doc/zstd_compression_format.md`](../zstd-ffi/vendor/zstd/doc/zstd_compression_format.md)
 in that tree is the format specification.
-To use the crate, read the [guides](../docs/README.md) instead; for checks and
+To use the crate, read the [guides](../docs/README.md) instead. For checks and
 repository layout, see [development](../docs/development.md).
 
 ## Where to start
@@ -22,8 +22,7 @@ repository layout, see [development](../docs/development.md).
 
 Specifications share an outline: module and ownership boundaries, public
 surface, control and data flow with Mermaid diagrams, and error propagation.
-What is missing or slower than the reference is listed under
-[known gaps](#known-gaps).
+[Known gaps](#known-gaps) lists what is missing or slower than the reference.
 
 ## Module map
 
@@ -66,9 +65,9 @@ graph TD
 ```
 
 Public modules own configuration, ownership, sessions and high-level errors.
-Private `core` modules own algorithms and state machines. Their errors
-(`CoreError`, the decoder's internal errors) never appear in public
-signatures. Each codec compiles on its own, with or without `std`.
+Private `core` modules own algorithms and state machines. The errors of the
+`core` modules (`CoreError`, the decoder's internal errors) never appear in
+public signatures. Each codec compiles on its own, with or without `std`.
 
 ## Common boundaries
 
@@ -108,7 +107,7 @@ The `framed` container format, the OpenZL-facing surface and the C ABI.
 | Specification | Scope |
 | --- | --- |
 | [Framed containers](framing.md) | The `framed` wire format and the framed compressor: owner, sessions, structured input, std adapters, state and memory. |
-| [Framed decoder](framed-decoder.md) | `FramedDecompressor`: detection, validation, events, dictionaries and budgets; the `FramedSeekReader` index and dependency plan. |
+| [Framed decoder](framed-decoder.md) | `FramedDecompressor`: detection, validation, events, dictionaries and budgets. Also the `FramedSeekReader` index and dependency plan. |
 | [OpenZL integration](openzl-integration.md) | The zstd calls OpenZL's codec makes and their mzstd counterparts: magicless frames, `CParameter`, standalone dictionaries and `FrameHeaderInfo`. |
 | [C ABI](c-abi.md) | `mzstd-ffi`: one-shot and session functions, handle lifecycle, validation, panic guard and status mapping. |
 
@@ -127,35 +126,48 @@ How the repository measures, tests, proves and publishes itself.
 ## Known gaps
 
 - **Scope.** Both codecs take raw and Zstandard-format dictionaries
-  ([dictionaries](dictionaries.md), [decompressor](decompressor.md#dictionaries));
-  the parallel compressor and the C ABI do not. Magicless frames are written by `Compressor` and read by the
-  decoder (not by the parallel or framed compressors, nor the C ABI;
-  [OpenZL integration](openzl-integration.md)). There are no external
-  sequence producers, and no legacy (v0.x) frames.
-- **Speed.** A `Backend` (`fearless_simd` level) is chosen once per codec
-  and dispatched once per block. In the cold comparison against zstd 1.5.7
-  ([benchmarks](../docs/benchmarks/README.md), Ryzen 9 7950X under KVM,
-  AVX-512, 2026-11-12, host shared with other tenants) compression runs at
-  a median 1.216x the reference's speed, faster in 174 of 192 dataset/level
-  pairs, and decompression at 1.521x, faster in 152. These medians include
-  empty and tiny inputs. The encoder still trails on Alice at nine levels
-  (0.82-0.97x in that noisy run), and on the whole `silesia.tar` in
-  lzbench by up to 2.4% at `--fast` 5 and 1 and at levels 1, 2, 5 and 8
-  (2026-11-12, fastest of three rounds: 0.996x, 1.002x and 0.993x at
-  `--fast` 5, 3 and 1, 0.979x, 0.989x and 1.011x at levels 1 to 3, 0.976x
-  and 0.990x at levels 5 and 8, 1.05-1.25x at levels 11 to 22): the
-  `fast` finder's path from a match to the next search still reloads and
-  stores about 25 values ([encoder core](encoder-core.md#known-gaps)).
-  The decoder trails on compressible text (Alice 0.911x and cyclic Alice
-  0.963x in the median); in lzbench it is level with zstd at `--fast` 5
-  and 3 (1.006x and 0.998x), at 0.987x at `--fast` 1 and behind from
-  level 1 up (0.947-0.965x at levels 1 to 8, 0.936-0.966x at levels 11
-  to 22): its four-stream Huffman loops, now in lockstep like the
-  reference's assembly loops, still take about 15% more cycles than those
+  ([dictionaries](dictionaries.md), [decompressor](decompressor.md#dictionaries)).
+  The parallel compressor and the C ABI do not. `Compressor` writes magicless
+  frames and the decoder reads them. The parallel and framed compressors and
+  the C ABI do not support them ([OpenZL integration](openzl-integration.md)).
+  There are no external sequence producers, and no legacy (v0.x) frames.
+- **Speed: dispatch and cold comparison.** Each codec chooses a `Backend`
+  (`fearless_simd` level) once and dispatches it once per block. The cold
+  comparison against zstd 1.5.7 ([benchmarks](../docs/benchmarks/README.md))
+  ran on 2026-11-12 on a Ryzen 9 7950X under KVM, with AVX-512. The host was
+  shared with other tenants. In that comparison:
+  - Compression runs at a median 1.216x the reference's speed and is faster in
+    174 of 192 dataset/level pairs.
+  - Decompression runs at a median 1.521x the reference's speed and is faster
+    in 152 pairs.
+  - These medians include empty and tiny inputs.
+- **Speed: the encoder.** The encoder still trails on Alice at nine levels
+  (0.82-0.97x in that noisy run). In lzbench it also trails on the whole
+  `silesia.tar`, by up to 2.4%, at `--fast` 5 and 1 and at levels 1, 2, 5
+  and 8. The lzbench speeds against the reference (2026-11-12, fastest of
+  three rounds) are:
+  - 0.996x, 1.002x and 0.993x at `--fast` 5, 3 and 1.
+  - 0.979x, 0.989x and 1.011x at levels 1 to 3.
+  - 0.976x and 0.990x at levels 5 and 8.
+  - 1.05-1.25x at levels 11 to 22.
+
+  The encoder trails because the `fast` finder's path from a match to the next
+  search still reloads and stores about 25 values
+  ([encoder core](encoder-core.md#known-gaps)).
+- **Speed: the decoder.** The decoder trails on compressible text (Alice
+  0.911x and cyclic Alice 0.963x in the median). In lzbench:
+  - It is level with zstd at `--fast` 5 and 3 (1.006x and 0.998x).
+  - It runs at 0.987x at `--fast` 1.
+  - It is behind from level 1 up (0.947-0.965x at levels 1 to 8, 0.936-0.966x
+    at levels 11 to 22).
+
+  The decoder trails because its four-stream Huffman loops still take about
+  15% more cycles than the reference's assembly loops. The mzstd loops now run
+  in lockstep, as the assembly loops do
   ([decoder fast paths](decoder-performance.md#known-gaps)).
-- **Parallel frames.** They decode anywhere, but they are not identical to
-  the serial encoder's frames or to ZSTDMT's: segments are primed with their
-  overlap the way ZSTDMT primes a job, but the overlap is capped at a
-  quarter of a segment and LDM runs per segment.
+- **Parallel frames.** These frames decode anywhere, but they are not identical
+  to the serial encoder's frames or to ZSTDMT's. Segments are primed with their
+  overlap the way ZSTDMT primes a job. But the overlap is capped at a quarter
+  of a segment, and LDM runs per segment.
 - **Decoder memory.** Streaming history may reach twice the window plus a
   block. Allocation follows actual output.

@@ -36,29 +36,40 @@ graph TD
 `Backend` (the `fearless_simd` level chosen when the compressor is built)
 reaches the parser through `BlockInput::backend` and the LDM through an
 argument of `generate_sequences`. Each strategy entry dispatches once per
-block; `opt_generic` is monomorphized over the SIMD token, the optimization
-level (0 for btopt, 2 for the ultra strategies), whether the window has
-an external dictionary and whether a dictionary is attached, which are the
-reference's template parameters.
+block. `opt_generic` is monomorphized over these parameters:
+
+- the SIMD token
+- the optimization level (0 for btopt, 2 for the ultra strategies)
+- whether the window has an external dictionary
+- whether a dictionary is attached
+
+The parameters after the SIMD token are the reference's template parameters.
+
 `find_matches` picks the `get_all_matches` instance for the block's minimum
-match length (`ZSTD_selectBtGetAllMatches`); the branch resolves the same
+match length (`ZSTD_selectBtGetAllMatches`). The branch resolves the same
 way for every position of a block. `get_all_matches` and `count_tail` are
-`#[fearless_simd_macros::simd]` entries: their bodies run in the backend's
+`#[fearless_simd_macros::simd]` entries. Their bodies run in the backend's
 feature context, so the vector loads and compares inline into them.
 
 Per block, `Finder::split(ms)` divides the match state into a `Finder` and
-the `OptState` the parser keeps pricing with. The `Finder` borrows the hash
-table, the tree (cut to `2 << btLog` cells) and the 3-byte hash table, and
-precomputes the hash logs, `bt_mask`, `nb_compares`, `sufficient_len`, the
-low limit and `max_distance` (`u32::MAX` with a loaded dictionary, which
-reproduces `ZSTD_getLowestMatchIndex`). It owns `next_to_update` and
-`next_to_update3` for the block and stores them back afterwards, so the
-search reloads and recomputes nothing per call. `update_tree` stays out of
-line: inlined, its copy of the walk crowded the search's registers. Each
-search hints the hash cell and the 3-byte hash cell of `ip + 4`, and each
-tree insertion the hash cell of `ip + 4`, through the `branches` crate's
-safe `prefetch_read_data`; four positions ahead measured best (the largest
-wall-clock gain on 1 MiB inputs).
+the `OptState` the parser keeps pricing with. The `Finder`:
+
+- borrows the hash table, the tree (cut to `2 << btLog` cells) and the 3-byte
+  hash table.
+- precomputes the hash logs, `bt_mask`, `nb_compares`, `sufficient_len`, the
+  low limit and `max_distance`. With a loaded dictionary, `max_distance` is
+  `u32::MAX`, which reproduces `ZSTD_getLowestMatchIndex`.
+- owns `next_to_update` and `next_to_update3` for the block and stores them back
+  afterwards.
+
+Thus the search reloads and recomputes nothing per call. `update_tree` stays out
+of line, because when it was inlined, its copy of the walk crowded the search's
+registers.
+
+Each search hints the hash cell and the 3-byte hash cell of `ip + 4`, and each
+tree insertion hints the hash cell of `ip + 4`. The hints go through the
+`branches` crate's safe `prefetch_read_data`. Four positions ahead measured best
+(the largest wall-clock gain on 1 MiB inputs).
 
 ## The parser
 
@@ -80,18 +91,26 @@ stateDiagram-v2
 
 The control flow is `ZSTD_compressBlock_opt_generic` line for line. The
 position table (`opt`, `ZSTD_optimal_t`) and the match buffer live in
-`OptState` and are moved out for the block, as is the LDM candidate store
-(lent by `ldm::block_compress` and handed back with its cursor unchanged,
-which is what the reference's header copy amounts to). The reference carves
-both tables uninitialized from its workspace. Here the position table grows
-only when a block's first match is found (`grow_positions`, cold), to at
-most `min(block length + 3, ZSTD_OPT_SIZE)` entries, and the parser indexes
-a `&mut [Optimal]` slice that stays in registers. The match table
-(`OptState::reserve_matches`) holds `min(ZSTD_OPT_SIZE, block length + 3,
-nb_compares + 5)` entries: a search reports at most three repeat matches or
-one 3-byte hash match, one match per tree comparison and one LDM candidate. `OptState::allocate` at
-frame start sizes only the frequency tables, so an empty frame never fills
-them and a tiny one fills a few dozen entries instead of 4099.
+`OptState` and are moved out for the block. The LDM candidate store is moved out
+in the same way. `ldm::block_compress` lends the store and gets it back with its
+cursor unchanged, which is what the reference's header copy amounts to.
+
+The reference carves both tables uninitialized from its workspace. Here the
+position table grows only when a block's first match is found (`grow_positions`,
+cold). It grows to at most `min(block length + 3, ZSTD_OPT_SIZE)` entries. The
+parser indexes a `&mut [Optimal]` slice that stays in registers.
+
+The match table (`OptState::reserve_matches`) holds
+`min(ZSTD_OPT_SIZE, block length + 3, nb_compares + 5)` entries, because a search
+reports at most:
+
+- three repeat matches or one 3-byte hash match.
+- one match per tree comparison.
+- one LDM candidate.
+
+`OptState::allocate` at frame start sizes only the frequency tables. Thus an
+empty frame never fills the position and match tables, and a tiny one fills a few
+dozen entries instead of 4099.
 
 ### Prices
 
@@ -121,11 +140,11 @@ sequenceDiagram
     P->>S: set_base_prices
 ```
 
-All sums wrap as the reference's `U32` sums do, so each price equals
+All sums wrap as the reference's `U32` sums do. Thus each price equals
 `ZSTD_rawLiteralsCost`, `ZSTD_litLengthPrice` and `ZSTD_getMatchPrice`
 computed from the frequencies. The offset and match-length parts of a match
-price are computed apart; the offset part once per candidate match rather
-than once per length. Every table is a power of two longer than any code
+price are computed apart. The offset part is computed once per candidate match
+rather than once per length. Every table is a power of two longer than any code
 its index function can return, so the masked index needs no bounds check.
 Predefined prices (`zop_predef`, blocks of at most eight bytes with fresh
 statistics) bypass the tables.
@@ -135,31 +154,36 @@ btultra2's first block), so a tiny input pays for the rebuild on every
 call. `weights` therefore computes a whole table's weights with a
 vectorizable float form. For `stat + 1 < 2^24` the `f32` holding it is
 exact: `bits >> 23` is `highbit32(stat + 1) + 127` and `bits >> 15`
-additionally carries the eight bits of `(stat + 1) << 8 >> highbit`. If any
-`stat + 1` reaches `2^24`, which the scaled frequencies never do (they stay
-below 2^19), the table is redone with the integer form, which wraps exactly
-as the reference's `stat << 8` does. `update_stats` patches literal weights
-through a fixed 256-entry view of the frequencies, with the level's weight
-form chosen once per sequence; a run of 64 or more literals increments the
-frequencies as the reference does and then rebuilds all 256 literal weights
-at once with `weights`, which is cheaper than patching each.
+additionally carries the eight bits of `(stat + 1) << 8 >> highbit`.
+
+If any `stat + 1` reaches `2^24`, the table is redone with the integer form. The
+integer form wraps exactly as the reference's `stat << 8` does. The scaled
+frequencies never reach `2^24`, because they stay below 2^19.
+
+`update_stats` patches literal weights through a fixed 256-entry view of the
+frequencies, with the level's weight form chosen once per sequence. For a run of
+64 or more literals, it increments the frequencies as the reference does. Then it
+rebuilds all 256 literal weights at once with `weights`, which is cheaper than
+patching each.
 
 ## The binary tree
 
-`Ctx` holds a block's constants: the prefix and external-dictionary bytes
-as plain slices (an index at or above `dict_limit` is an offset into the
-prefix, one below it an offset from the end of the external segment), the
-block end and the minimum match length. `TreeWalk::run` is the loop that
-`ZSTD_insertBt1` and `ZSTD_insertBtAndGetAllMatches` share: it re-links the
-tree around the inserted position and reports each candidate longer than
-every earlier one through a closure (which records the match for the
-search and does nothing for an insertion).
+`Ctx` holds a block's constants: the prefix and external-dictionary bytes as
+plain slices, the block end and the minimum match length. An index at or above
+`dict_limit` is an offset into the prefix. An index below `dict_limit` is an
+offset from the end of the external segment.
+
+`TreeWalk::run` is the loop that `ZSTD_insertBt1` and
+`ZSTD_insertBtAndGetAllMatches` share. It re-links the tree around the inserted
+position. It reports each candidate longer than every earlier one through a
+closure. The closure records the match for the search and does nothing for an
+insertion.
 
 An insertion or search whose first candidate is already below the window
 (almost every position of incompressible input) only clears its two cells.
 A child cell is `(index << 1) & cells`, and the loop tests its condition at
 the bottom. The repeat-offset checks read the candidate word before testing
-the window, as the reference's `&` allows, and guard prefix candidates with
+the window, as the reference's `&` allows. They guard prefix candidates with
 `rep_offset != 0 && rep_offset <= ip_offset` (the reference's
 `rep_offset - 1 < curr - dictLimit`), so one slice `prefix[..ip + 4]` covers
 every candidate read. `Ctx` cuts the prefix at the block end, so lengths are
@@ -187,26 +211,36 @@ flowchart TD
 
 The tree is cut to its exact size, `2 * (btMask + 1)` cells, and every cell
 index is masked with `2 * btMask + 1`. The cell indices are below that size
-already, so the mask changes nothing, but it lets the compiler drop the
+already, so the mask changes nothing. But it lets the compiler drop the
 bounds checks from the walk. The reference parks a finished side on a dummy
-cell; here that side is simply not cleared.
+cell. Here that side is simply not cleared.
 
 ### Match-length kernels (`opt_count`)
 
 `count_ordered` is the walk's comparison. It compares the first word of each
-side inline, with one length test apiece. If they differ, it returns the
-length from a trailing-zero count and the order of the first differing bytes
-(`match[len] < ip[len]`, which the walk branches on next) from a compare of
-the byte-swapped words. Longer runs continue in `count_ordered_run`, out of
-line and hinted unlikely, so the walk's state is not spilled at every
-candidate; it starts after the matched first word and compares up to
-`INLINE_WORDS` (2) more words before `count_tail`, out of line: two more words, then
-native vectors (the backend's 32 or 64 lanes, else 16; the scalar
-fallback emulates them), then words, then one word ending at the limit that
-overlaps bytes already known equal. `count` is `ZSTD_count` within one
-segment and `count_2segments` is `ZSTD_count_2segments`; the repeat-offset
-checks, the 3-byte hash candidate and the LDM's forward match length use
-them. Every variant returns exactly the byte-by-byte length.
+side inline, with one length test apiece. If the words differ, it returns two
+values:
+
+- The length, from a trailing-zero count.
+- The order of the first differing bytes (`match[len] < ip[len]`, which the walk
+  branches on next), from a compare of the byte-swapped words.
+
+Longer runs continue in `count_ordered_run`. This function is out of line and
+hinted unlikely, so the walk's state is not spilled at every candidate. It starts
+after the matched first word and compares up to `INLINE_WORDS` (2) more words
+before it calls `count_tail`. `count_tail`, also out of line, compares in this
+order:
+
+- two more words.
+- native vectors (the backend's 32 or 64 lanes, else 16). The scalar fallback
+  emulates them.
+- words.
+- one word ending at the limit that overlaps bytes already known equal.
+
+`count` is `ZSTD_count` within one segment and `count_2segments` is
+`ZSTD_count_2segments`. The repeat-offset checks, the 3-byte hash candidate and
+the LDM's forward match length use them. Every variant returns exactly the
+byte-by-byte length.
 
 ## Long distance matching
 
@@ -219,12 +253,12 @@ from `opt_count` (both segments). Its backward length is a byte loop, as in
 the reference. The rolling hash is a serial dependency chain (each step
 shifts the previous state), so it stays scalar.
 
-`Gear::reset` (`ZSTD_ldm_gear_reset`) feeds the `minMatchLength` bytes
-before the first position of a chunk, and the bytes before an anchor after
-a match, into the hash without recording splits, and keeps the result.
-zstd 1.5.7 computed that hash and discarded it, so the state after a reset
-was the state before it; 1.6.0 stores it, which moves every later split
-point and so changes the sequences, and the frames, of every LDM
+`Gear::reset` (`ZSTD_ldm_gear_reset`) feeds bytes into the hash without
+recording splits, and keeps the result. The bytes are the `minMatchLength` bytes
+before the first position of a chunk, and the bytes before an anchor after a
+match. zstd 1.5.7 computed that hash and discarded it, so the state after a reset
+was the state before it. 1.6.0 stores the hash. The stored hash moves every later
+split point and so changes the sequences, and the frames, of every LDM
 compression.
 
 ```mermaid
@@ -238,29 +272,30 @@ stateDiagram-v2
 ```
 
 `LdmParams::adjust` (`ZSTD_ldm_adjustParameters`) derives a zero hash log
-from the window and the hash rate: `windowLog - hashRateLog` clamped to
-`6..=30`, or the minimum `6` when the window is no larger than the hash rate
-(zstd 1.6.0). zstd 1.5.7 wrapped that unsigned difference around and took
-the maximum, a 2^30-entry table for a small window.
+from the window and the hash rate. The result is `windowLog - hashRateLog`
+clamped to `6..=30`, or the minimum `6` when the window is no larger than the
+hash rate (zstd 1.6.0). zstd 1.5.7 wrapped that unsigned difference around and
+took the maximum, a 2^30-entry table for a small window.
 
 ## Dictionaries
 
 ### Attached dictionaries (dictMatchState)
 
-`btopt_dms` and `btultra_dms` (`ZSTD_compressBlock_{btopt,btultra}_dictMatchState`;
-btultra2 has no variant of its own and uses `btultra_dms`, as the reference's
-selection table does) run `opt_generic::<S, OPT_LEVEL, false, true>`. The
+`btopt_dms` and `btultra_dms` (`ZSTD_compressBlock_{btopt,btultra}_dictMatchState`)
+run `opt_generic::<S, OPT_LEVEL, false, true>`. btultra2 has no variant of its
+own and uses `btultra_dms`, as the reference's selection table does. The
 `DMS` const parameter is the reference's `dictMode == ZSTD_dictMatchState`
-template argument: the noDict (`EXT = false, DMS = false`) and extDict
+template argument. The noDict (`EXT = false, DMS = false`) and extDict
 (`EXT = true, DMS = false`) instances compile exactly the branches they had
 before. A `*_dms` entry called without `BlockInput::dms` runs the plain
 noDict parser, which is what `ZSTD_matchState_dictMode` selects then.
 
 `Ctx::with_dictionary` derives the dictionary's constants once per block
-into `DictSearch` (`dmsHashLog`, `dmsBtMask`, `dmsLowLimit`, `dmsHighLimit`,
-`dmsBtLow`, its hash table, its tree cut to `2 << dmsBtLog` cells and its
-bytes). Dictionary index `i` is window index `i + dmsIndexDelta`, with
-`dmsIndexDelta = windowLow - dmsHighLimit`: the dictionary ends just below
+into `DictSearch`. The constants are `dmsHashLog`, `dmsBtMask`, `dmsLowLimit`,
+`dmsHighLimit` and `dmsBtLow`. `DictSearch` also holds the dictionary's hash
+table, its tree cut to `2 << dmsBtLog` cells and its bytes. Dictionary index `i`
+is window index `i + dmsIndexDelta`, with
+`dmsIndexDelta = windowLow - dmsHighLimit`. Thus the dictionary ends just below
 the window's low limit, where the attach left the working window.
 
 ```mermaid
@@ -283,13 +318,14 @@ sequenceDiagram
     I-->>G: matches, nextToUpdate = matchEndIdx - 8
 ```
 
-The dictionary's tree is only read: candidates are compared through
+The dictionary's tree is only read. Candidates are compared through
 `Ctx::count_dictionary` (`ZSTD_count_2segments(ip, dmsBase + i, iend,
-dmsEnd, prefixStart)`; a candidate whose known common bytes already run past
-the dictionary's end counts nothing more, as the reference's does), and the
-walk follows the smaller/larger child by the candidate's next byte, read in
-the dictionary or, past its end, at window index `i + length +
-dmsIndexDelta` in the prefix.
+dmsEnd, prefixStart)`). A candidate whose known common bytes already run past
+the dictionary's end counts nothing more, as the reference's does.
+
+The walk follows the smaller/larger child by the candidate's next byte. It reads
+that byte in the dictionary or, past the dictionary's end, at window index
+`i + length + dmsIndexDelta` in the prefix.
 
 ### Statistics from dictionary entropy tables
 
@@ -297,8 +333,8 @@ dmsIndexDelta` in the prefix.
 inherited entropy tables (`BlockInput::symbol_costs`, the reference's
 `ms->opt.symbolCosts = &prevCBlock->entropy`). On a frame's first block
 (`litLengthSum == 0`) it seeds the frequencies from them when their Huffman
-table is `Repeat::Valid`, which only a Zstandard-format dictionary covering
-all 256 bytes produces; this applies to attached, copied and loaded
+table is `Repeat::Valid`. Only a Zstandard-format dictionary covering all 256
+bytes produces such a table. This seeding applies to attached, copied and loaded
 dictionaries alike.
 
 ```mermaid
@@ -317,12 +353,15 @@ The bit costs come from `huf::CTable::symbol_nb_bits`
 (`HUF_getNbBitsFromCTable`) and `fse::CTable::max_nb_bits`
 (`FSE_getMaxNbBits`). `freq_from_bit_cost` is zstd 1.6.0's
 `ZSTD_freqFromBitCost`: `2^(scale - cost)` for `0 < cost < scale`, and `1`
-otherwise. A cost at or above the scale arises from absent FSE symbols
-(`tableLog + 1` bits, as the dictionary's length tables are built over the
-whole alphabet, see [dictionaries](dictionaries.md)) and from Huffman
-tables of 12 bits, which the reader accepts although the literal scale is
-11. zstd 1.5.7 shifted by the negative difference there (undefined in C);
-1.6.0 and mzstd take the minimum frequency.
+otherwise. A cost at or above the scale has two sources:
+
+- Absent FSE symbols cost `tableLog + 1` bits, because the dictionary's length
+  tables are built over the whole alphabet (see [dictionaries](dictionaries.md)).
+- Some Huffman tables have 12 bits. The reader accepts them although the literal
+  scale is 11.
+
+zstd 1.5.7 shifted by the negative difference there (undefined in C). 1.6.0 and
+mzstd take the minimum frequency.
 
 ## Invariants
 
@@ -340,27 +379,27 @@ tables of 12 bits, which the reader accepts although the literal scale is
 
 ## Known gaps
 
-- The tree walk still pays one length test for the candidate's word and one
-  for the current position's per visited node, which the reference's
-  pointer arithmetic does not. On Alice at level 15 `get_all_matches` and
-  `update_tree` execute about 18% more instructions than the reference's
-  search; at level 19 and on 1 MiB inputs the parser executes fewer in
-  total, and with the prefetches every measured btopt..btultra2 case runs
+- The tree walk still pays one length test for the candidate's word and one for
+  the current position's word per visited node. The reference's pointer
+  arithmetic does not pay for these tests. On Alice at level 15
+  `get_all_matches` and `update_tree` execute about 18% more instructions than
+  the reference's search. At level 19 and on 1 MiB inputs the parser executes
+  fewer in total. With the prefetches every measured btopt..btultra2 case runs
   at least as fast as the reference.
-- Branchless child selection in the walk measured 19% slower: the next
+- Branchless child selection in the walk measured 19% slower, because the next
   node's load becomes data-dependent and loses speculation.
 - `MatchState::reset` zeroes the hash, tree and 3-byte hash tables on every
   frame for these strategies, while the reference keeps them when indices
-  continue. Every read here is checked against the window first: the hash
-  and 3-byte candidates against the window low, and each inserted node
-  rewrites both of its own cells. So the btopt..btultra2 tables could be
-  kept as the fast and dfast ones are. On a 64-byte input that zeroing is
-  about 4K of the roughly 80K instructions per call.
+  continue. Every read here is checked against the window first. The hash and
+  3-byte candidates are checked against the window low, and each inserted node
+  rewrites both of its own cells. So the btopt..btultra2 tables could be kept as
+  the fast and dfast ones are. On a 64-byte input that zeroing is about 4K of
+  the roughly 80K instructions per call.
 - The gear hash is scalar. A vector version would have to rebuild the
   rolling state from the last 64 bytes in every lane.
-- Dictionaries: `FSE_getMaxNbBits` reads every symbol up to `MaxLL`/`MaxML`, also past a
-  dictionary table's largest symbol. The reference reads uninitialized
-  workspace there; this port reads whatever an earlier build left in the
-  table (zero for a fresh one). Trained dictionaries cover every symbol, so
-  only hand-made dictionaries with short litlength or matchlength tables
+- Dictionaries: `FSE_getMaxNbBits` reads every symbol up to `MaxLL`/`MaxML`,
+  also past a dictionary table's largest symbol. The reference reads
+  uninitialized workspace there. This port reads whatever an earlier build left
+  in the table (zero for a fresh one). Trained dictionaries cover every symbol,
+  so only hand-made dictionaries with short litlength or matchlength tables
   can differ.

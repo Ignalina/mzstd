@@ -2,11 +2,11 @@
 
 `mzstd::compressor::parallel` divides a known input into fixed independent
 segments and assembles them into one standard Zstandard frame. It supports
-levels -131072–22. Dictionaries, magicless frames, and framing containers are
-unsupported by this API. Output is deterministic for fixed input and segment
-settings, but differs from serial compression and zstd's multithreaded mode.
+levels -131072–22. This API does not support dictionaries, magicless frames, or
+framing containers. Output is deterministic for fixed input and segment
+settings, but it differs from serial compression and zstd's multithreaded mode.
 
-The caller runs the tasks using scoped threads, Rayon, or another executor.
+The caller runs the tasks with scoped threads, Rayon, or another executor.
 The library does not create a thread pool.
 
 ## Compressing a slice
@@ -36,10 +36,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`take_tasks` transfers each task once. Every taken task must run or be dropped
-so its completion can be reported. Join workers before finalization: it
-collects already reported results, checks the source, and assembles the frame
-in input order. A missing completion returns `InvalidState`.
+`take_tasks` transfers each task once. You must run or drop every taken task, so
+that it can report its completion. Join workers before finalization. Finalization
+collects the results already reported, checks the source, and assembles the frame
+in input order. If a completion is missing, it returns `InvalidState`.
 
 ## Running tasks with Rayon
 
@@ -72,16 +72,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 For many unrelated small inputs, another option is one ordinary `Compressor` per
-worker. That preserves serial compression decisions for each input. The batch
-API above splits **one** input into a single assembled stream.
+worker. That option preserves serial compression decisions for each input. The
+batch API above splits **one** input into a single assembled stream.
 
 ## Streaming input
 
 When input arrives in chunks, `start(stream, window)` returns a session and a task
-queue. Each full segment the session accepts becomes a task on that queue;
-clone the queue for each executor and run `for task in queue { task.run() }`.
+queue. Each full segment that the session accepts becomes a task on that queue.
+Clone the queue for each executor and run `for task in queue { task.run() }`.
 The session delivers finished parts in input order while later segments are
-still encoding, and closes the queue when the stream finishes, fails, or is
+still encoding. It closes the queue when the stream finishes, fails, or is
 dropped.
 
 ```rust
@@ -141,23 +141,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- `process` never blocks. `Pending` means the window is full or a flush or
-  finish waits for queued tasks; call `wait`, which blocks until one completes.
-- `window` bounds the segments queued, running or awaiting delivery, and so the
-  session's memory. A full window stops input from being consumed.
+- `process` never blocks. `Pending` means that the window is full, or that a flush
+  or finish waits for queued tasks. Call `wait`, which blocks until one task
+  completes.
+- `window` bounds the segments that are queued, running or awaiting delivery. Thus
+  it also bounds the session's memory. While the window is full, the session does
+  not consume input.
 - With the exact input size declared and no flushes, the output is byte-identical
-  to `prepare_slice` over the same bytes, however the input was chunked. `Operation::Flush` ends the current
-  segment early, which moves later segment boundaries.
-- On a single thread, run `queue.try_recv()` tasks before `wait`; nothing else
-  will. Dropping every queue handle fails the stream instead of hanging.
-- `into_session(stream, window)` returns an owned session without a lifetime;
+  to `prepare_slice` over the same bytes. The size of the input chunks does not
+  matter. `Operation::Flush` ends the current segment early, which moves later
+  segment boundaries.
+- On a single thread, run the `queue.try_recv()` tasks before `wait`, because
+  nothing else runs them. If you drop every queue handle, the stream fails instead
+  of hanging.
+- `into_session(stream, window)` returns an owned session without a lifetime.
   `into_compressor` returns the compressor.
 
 ## Reader and writer adapters
 
-`writer(sink, stream, window)` and `reader(source, stream, window)` wrap the same session in
-`std::io::Write` and `std::io::Read` and return the task queue beside the
-adapter, so the loop above becomes `std::io::copy`:
+`writer(sink, stream, window)` and `reader(source, stream, window)` wrap the same
+session in `std::io::Write` and `std::io::Read`. They return the task queue beside
+the adapter, so the loop above becomes `std::io::copy`:
 
 ```rust
 use mzstd::compressor::parallel::{ParallelCompressor, ParallelConfig, TaskCount};
@@ -191,19 +195,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- Unlike `process`, the adapters block: a write waits while the window is
+- Unlike `process`, the adapters block. A write waits while the window is
   full, a read waits for the next part, and `finish` waits for every part. Run
-  the queue on threads other than the one using the adapter.
-- With the exact input size declared and no flushes, output matches `prepare_slice`. The writer's
-  `flush` is `Operation::Flush`: it makes everything written decodable and
-  moves later segment boundaries.
+  the queue on threads other than the one that uses the adapter.
+- With the exact input size declared and no flushes, output matches
+  `prepare_slice`. The writer's `flush` is `Operation::Flush`. It makes everything
+  written decodable and moves later segment boundaries.
 - The writer keeps every compressed byte until the sink takes it, so short
-  writes, `WouldBlock` and sink errors lose nothing, and `finish` hands the
-  adapter back inside `FinishError` for a retry, as `EncoderWriter` does.
-  `reader.into_parts()` returns source bytes read ahead of the session.
+  writes, `WouldBlock` and sink errors lose nothing. On failure, `finish` returns
+  the adapter inside `FinishError` for a retry, as `EncoderWriter` does.
+- `reader.into_parts()` returns source bytes read ahead of the session.
 - Session failures arrive as `std::io::Error` with the `ParallelEncodeError`
-  as their source. Dropping an adapter abandons the stream and closes the
-  queue.
+  as their source. A dropped adapter abandons the stream and closes the queue.
 
 ## Segments and compressed size
 
@@ -211,12 +214,14 @@ Segment size defaults to 4 MiB and accepts 64 KiB–256 MiB. Effective task
 count is at most the number of segments. Task grouping and completion order do
 not change output bytes.
 
-Segments are primed with preceding input: an eighth of the window for most
-strategies, or the full window for `BtUltra` and `BtUltra2`. The overlap is not
-capped by segment size. Long distance matching runs within each
-segment. Compression can be worse than serial compression on data whose useful
-history exceeds that overlap; compare compressed size as well as elapsed time.
-An input that fits in one segment uses serial encoding and matches `Compressor`.
+The compressor primes each segment with the input before it. This overlap is an
+eighth of the window for most strategies, or the full window for `BtUltra` and
+`BtUltra2`. Segment size does not limit the overlap. Long distance matching runs
+within each segment.
+
+Compression can be worse than serial compression on data whose useful history
+exceeds that overlap. Compare compressed size as well as elapsed time. An input
+that fits in one segment uses serial encoding and matches `Compressor`.
 
 ## Sources and staging
 
@@ -230,23 +235,23 @@ An input that fits in one segment uses serial encoding and matches `Compressor`.
 `tasks` is a validated `TaskCount`. `FileSource` uses positional reads on Unix
 and Windows. `SeekSource` accepts `Read + Seek + Send`, serializes seek/read
 operations, and lets compression run concurrently. Sources must remain immutable
-for the batch lifetime; identity checks cannot detect every in-place mutation.
+for the batch lifetime. Identity checks cannot detect every in-place mutation.
 
 Owned sources and shared handles use the same generic entry point. For an
 existing `Arc<FileSource>`, type inference can require
 `prepare_source::<FileSource, _>(shared_file, tasks)`.
 
-Batch output is staged in memory. Use streaming sessions and their bounded
-window when the complete input or compressed output should not be retained.
+A batch keeps its output in memory. If you do not want to retain the complete
+input or compressed output, use streaming sessions and their bounded window.
 
 ## Output and cancellation
 
 `finish` returns a new vector. `finish_into` appends a frame and restores the
 vector's original length on failure. Write the completed frame to a sink or
-use the streaming writer; the caller controls flushing, durability, and publication.
+use the streaming writer. The caller controls flushing, durability, and publication.
 
-Every taken task must run or be dropped, and workers must finish before batch
-finalization. The batch does not wait for detached tasks. Dropping a batch abandons assembly without joining detached workers.
-Worker storage can be reused by the parallel owner. See
-[parallel mechanics](../architecture/parallel-compression.md) for lifecycle,
-source checks, memory, cancellation, and error propagation.
+You must run or drop every taken task, and workers must finish before batch
+finalization. The batch does not wait for detached tasks. A dropped batch abandons
+assembly and does not join detached workers. The parallel owner can reuse worker
+storage. See [parallel mechanics](../architecture/parallel-compression.md) for
+lifecycle, source checks, memory, cancellation, and error propagation.

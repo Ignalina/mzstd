@@ -6,6 +6,12 @@
   `serde_derive` move from 1.0.229 to 1.0.230 and `pin-project-lite` from
   0.2.17 to 0.2.19 in the workspace and `benchmarks/comparison`. Only
   benchmarks and profiling use them.
+- **Documentation in simpler English.** The README, guides, architecture
+  specifications and benchmark pages use shorter sentences with one meaning
+  each (ASD-STE100 style). The technical content is unchanged. The first
+  "Engine lifecycle" diagram in `architecture/encoder-core.md` had a malformed
+  closing fence, which also swallowed the next text and diagram. It is now
+  correct.
 
 ## [v0.2.19](https://github.com/M-Compressors/mzstd/releases/tag/v0.2.19) - 2026-12-21
 

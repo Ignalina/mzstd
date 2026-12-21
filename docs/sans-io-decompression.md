@@ -1,8 +1,8 @@
 # Sans I/O decompression
 
-Feed compressed input and supply writable output space as it becomes available.
+Supply compressed input and writable output space as they become available.
 Sessions own decoding state and retain no caller input/output slices between
-calls. `DecodeOperation::Process` allows more input; `Finish` declares the final
+calls. `DecodeOperation::Process` allows more input. `Finish` declares the final
 input boundary and enables truncation checks.
 
 | Input | Decoder |
@@ -12,7 +12,7 @@ input boundary and enables truncation checks.
 | Framing container · opt-in | `FramedDecompressor::start` |
 
 There is no separate parallel decoder. Parallel compression assembles a standard
-raw stream, decoded through the ordinary decoder APIs. For transport adapters,
+raw stream, which the ordinary decoder APIs decode. For transport adapters,
 see [Read / Write I/O](io.md).
 
 ## Decode a raw stream in chunks
@@ -67,13 +67,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-In an application where EOF is learned from a later read, offer chunks with
-`Process` and then call `process(&[], output, Finish)` until `Finished`.
+If your application learns about EOF only from a later read, offer chunks with
+`Process`. Then call `process(&[], output, Finish)` until `Finished`.
 After the first `Finish`, continue with `Finish` and exactly the remaining
 input suffix. Do not add new bytes or switch back to `Process`.
 
-`NeedsOutput` can occur after every input byte has been consumed: deliver the
-output and call again with an empty input slice and fresh output space.
+`NeedsOutput` can occur after the session consumed every input byte. In that case,
+deliver the output and call again with an empty input slice and fresh output space.
+
 The default `FrameMode::Concatenated` waits for final input. For protocols
 with bytes after one frame, select `FrameMode::Single` and preserve unconsumed
 input when `Finished` arrives. The example asserts an empty suffix because its input
@@ -82,8 +83,9 @@ contains exactly one complete member.
 ## Decode a framing container as events
 
 With `framed`, a framed session reports resource boundaries, metadata,
-payload fragments, directory entries, and a validated footer. Handle events
-before mutating the session again: events can borrow the session and output.
+payload fragments, directory entries, and a validated footer. Handle each event
+before you change the session again, because events can borrow the session and
+output.
 
 ```rust
 use mzstd::DecodeOperation;
@@ -142,20 +144,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`ResourceDataEnd` ends one resource's payload; it does not validate the rest of
-the container. Continue through `Finished` to validate remaining structure.
-The recipe has one resource; for multiple resources, route `ResourceData` to
-the destination selected by `ResourceStart` rather than concatenating payloads.
+`ResourceDataEnd` ends one resource's payload. It does not validate the rest of
+the container. Continue through `Finished` to validate the remaining structure.
+The recipe has one resource. For multiple resources, do not concatenate payloads.
+Route `ResourceData` to the destination selected by `ResourceStart`.
 See [framed event semantics](../architecture/framed-decoder.md).
 
 ## Limits and errors
 
-Set input, output, and window limits in `DecoderConfig` before
-starting a raw decoder. For framing, use `FramedDecodeConfig` and its framing
+Set input, output, and window limits in `DecoderConfig` before you
+start a raw decoder. For framing, use `FramedDecodeConfig` and its framing
 limits in addition to raw decoder limits. See [resource-limit configuration](decompression.md).
 
 Output delivered before a later error is partial and has not passed complete
-validation. Failure values carry consumed/produced counts for that failing
-call; account for them if your transport needs exact progress. Drop a failed
-session before starting a new operation. `Finish` reports truncated streams;
-an empty `Process` call does not declare EOF.
+validation. Failure values carry the consumed/produced counts of the failing
+call. Use these counts if your transport needs exact progress. Drop a failed
+session before you start a new operation. `Finish` reports truncated streams.
+An empty `Process` call does not declare EOF.

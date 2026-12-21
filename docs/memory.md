@@ -1,7 +1,7 @@
 # Buffers and memory reuse
 
-Every call involves two kinds of memory: the **destination** you hand to the
-codec, and the **workspace** the codec keeps for itself. You control both.
+Every call uses two kinds of memory: the **destination** that you give to the
+codec, and the **workspace** that the codec keeps for itself. You control both.
 
 | You want to | Use |
 | --- | --- |
@@ -9,16 +9,16 @@ codec, and the **workspace** the codec keeps for itself. You control both.
 | Append to a Vec you already own | `compress_into` / `decompress_into` |
 | Write into a fixed slice | `compress_to_slice` / `decompress_to_slice` |
 | Write into uninitialized memory | `compress_to_uninit` / `decompress_to_uninit` |
-| Cap what the codec keeps between calls | A [retention policy](#reusing-memory) |
+| Limit what the codec keeps between calls | A [retention policy](#reusing-memory) |
 
 ## Output buffers
 
 `compress` returns a new Vec. `compress_into` appends to a supplied vector and
-returns the range containing the new frame. Existing bytes remain intact and
-its original length is restored on failure.
+returns the range that contains the new frame. Existing bytes remain intact. On
+failure, `compress_into` restores the original length of the vector.
 
-`compress_to_slice` returns the number of bytes written. Allocate a conservative
-buffer using `Compressor::max_compressed_size`:
+`compress_to_slice` returns the number of bytes written. To allocate a
+conservative buffer, use `Compressor::max_compressed_size`:
 
 ```rust
 use mzstd::Compressor;
@@ -34,16 +34,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-An undersized slice returns an error and can contain a partial prefix. Retry
-the complete operation with sufficient storage. `compress_to_uninit` and
-`decompress_to_uninit` accept caller-owned `MaybeUninit<u8>` destinations;
-read only the prefix reported as initialized. See [decoder output contracts](../architecture/decoder-uninit-output.md).
+If the slice is too small, the call returns an error and the slice can contain a
+partial prefix. Retry the complete operation with sufficient storage.
+
+`compress_to_uninit` and `decompress_to_uninit` accept caller-owned
+`MaybeUninit<u8>` destinations. Read only the prefix that the call reports as
+initialized. See
+[decoder output contracts](../architecture/decoder-uninit-output.md).
 
 ## Reusing memory
 
-Keep a compressor or decompressor across requests to reuse workspace. Caller
-output capacity is managed separately. A retention policy controls storage
-kept between operations:
+To reuse workspace, keep a compressor or decompressor across requests. You manage
+caller output capacity separately. A retention policy controls the storage that a
+codec keeps between operations:
 
 | Retention policy | Effect |
 | --- | --- |
@@ -51,8 +54,10 @@ kept between operations:
 | `Bounded { max_bytes }` | Releases storage when retained accounting exceeds the ceiling |
 | `ReleaseAll` | Releases storage after an operation |
 
-Use `Compressor::builder(config).with_retention(policy).build()` or the decoder
-builder, and `trim(policy)` for immediate cleanup. `retained_bytes()` excludes
-caller output and allocator overhead. A retention ceiling is not a peak memory
-limit. Use a separate codec per simultaneous independent operation, or
-[parallel compression](parallel.md) to split one input across workers.
+To set the policy, use `Compressor::builder(config).with_retention(policy).build()`
+or the decoder builder. For immediate cleanup, use `trim(policy)`.
+`retained_bytes()` excludes caller output and allocator overhead. A retention
+ceiling is not a peak memory limit.
+
+Use a separate codec for each simultaneous independent operation. To split one
+input across workers, use [parallel compression](parallel.md).

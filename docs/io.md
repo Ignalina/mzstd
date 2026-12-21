@@ -2,7 +2,7 @@
 
 Use std adapters to connect the codecs to files, network streams, in-memory
 buffers, and other implementations of `Read` or `Write`. Adapters drive the same
-sessions as the [Sans I/O APIs](sans-io-compression.md), adding buffering
+sessions as the [Sans I/O APIs](sans-io-compression.md). They add buffering
 and synchronous I/O conventions.
 
 ## API map
@@ -14,12 +14,12 @@ and synchronous I/O conventions.
 | Parallel compression | `ParallelCompressor::reader` + task queue | `ParallelCompressor::writer` + task queue |
 | Decompress parallel output | `Decompressor::reader` | `Decompressor::writer` |
 | Framed compression · opt-in | `FramedCompressor::framed_reader` over complete borrowed resource inputs | `FramedCompressor::framed_writer` with resource writers |
-| Framed decompression · opt-in | `FramedDecompressor::framed_reader` → events; `framed_seek_reader` → selected resource `Read` | Drive framed decoder events and write payload to your sink |
+| Framed decompression · opt-in | `FramedDecompressor::framed_reader` → events, or `framed_seek_reader` → selected resource `Read` | Drive framed decoder events and write payload to your sink |
 
 The library has no dedicated framed decoder `Write` adapter. Its event API keeps
-resource boundaries and metadata visible; forward each payload event to an
-appropriate `Write` destination. It also has no parallel decoder: parallel
-compression produces one ordinary raw Zstandard stream.
+resource boundaries and metadata visible. Forward each payload event to an
+appropriate `Write` destination. The library also has no parallel decoder, because
+parallel compression produces one ordinary raw Zstandard stream.
 
 All adapters on this page require std. Enable `framed` for framing.
 `no_std` removes the std surface even when std is also enabled.
@@ -52,14 +52,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 When the total input size is unknown, use the default stream configuration for
-the encoder. Reading a decoder to EOF is necessary to observe final validation
-errors. A raw decoder reader can read past a frame boundary in `FrameMode::Single`; recover its source
-and buffered suffix with `into_parts` when another protocol message follows.
+the encoder. Read a decoder to EOF, or you will not see final validation errors.
+
+In `FrameMode::Single`, a raw decoder reader can read past a frame boundary. When
+another protocol message follows, recover the source and the buffered suffix with
+`into_parts`.
 
 ## Raw compression and decompression through `Write`
 
-An encoder writer accepts plain bytes; a decoder writer accepts compressed bytes.
-Each owns its sink and borrows its codec owner. Finalize **both** writers.
+An encoder writer accepts plain bytes, and a decoder writer accepts compressed
+bytes. Each writer owns its sink and borrows its codec owner. Finalize **both**
+writers.
 
 ```rust
 use mzstd::{Compressor, Decompressor, EncoderConfig, Level};
@@ -89,16 +92,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-A decoder writer's `finish` checks that input ends at a valid stream boundary;
+A decoder writer's `finish` checks that input ends at a valid stream boundary. Its
 `flush` only drains output and flushes the sink. Encoder `flush` also creates an
-intermediate decoding boundary and can change compressed size. Dropping a writer
-does not finalize or flush it.
+intermediate decoding boundary and can change compressed size. A dropped writer
+does not finalize or flush its stream.
 
 ## Parallel compression through `Read` and `Write`
 
 Both constructors return an adapter **and a task queue**. Run that queue on
-independent workers while using the adapter; reads, writes, and finish can block
-waiting for tasks. A queue with no running executor cannot make progress.
+independent workers while you use the adapter, because reads, writes, and finish
+can block until tasks complete. A queue with no running executor cannot make
+progress.
 
 This reader example compresses across scoped threads, then uses an ordinary
 decoder reader to restore the assembled raw stream:
@@ -138,22 +142,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-For the writer direction, the [complete parallel writer recipe](parallel.md#reader-and-writer-adapters)
-copies a source into the returned writer, then finishes it while workers keep
-running. The task window bounds outstanding segments; the parallel writer's
+For the writer direction, see the
+[complete parallel writer recipe](parallel.md#reader-and-writer-adapters). It
+copies a source into the returned writer, then finishes the writer while workers
+keep running. The task window bounds outstanding segments. The parallel writer's
 `flush` ends the current segment early. Decode its output with either raw adapter
 shown above. See [parallel output and backpressure](../architecture/parallel-compression.md).
 
 ## Framed compression through readers and resource writers
 
 `framed_reader` encodes a complete borrowed `FramedInput` into a `Read` stream.
-It does not accept resources that arrive later. Use `framed_writer` when input
-arrives gradually: start a resource, write its payload, finish it, release its
-borrow, then start another resource. Finish the enclosing container last.
+It does not accept resources that arrive later. When input arrives gradually, use
+`framed_writer`:
+
+- Start a resource, write its payload, and finish it.
+- Release its borrow, then start another resource.
+- Finish the enclosing container last.
 
 The [framed writer recipe](frames.md#write-resources-and-metadata) demonstrates
-compressed and uncompressed resource writers and metadata. Here is the reader
-direction, paired with sequential event decoding:
+compressed and uncompressed resource writers and metadata. This example shows the
+reader direction with sequential event decoding:
 
 ```rust
 use mzstd::framing::{
@@ -193,9 +201,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Framed decompression into a `Write` sink
 
 `FramedReader` lends events over a `BufRead` source. Wrap an ordinary `Read`
-in `BufReader`. For each `ResourceData` event, send `data.bytes` to your sink with
-`write_all`; use `ResourceStart` to select the destination for that resource.
-Continue until `next_event` returns `None`, after complete validation.
+in `BufReader`. Use each `ResourceStart` event to select the destination for that
+resource. For each `ResourceData` event, send `data.bytes` to your sink with
+`write_all`. Continue until `next_event` returns `None`, which it does after
+complete validation.
 
 ```rust
 use mzstd::framing::{
@@ -230,15 +239,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-This recipe uses in-memory sinks; a resource router can instead choose files or
-other writers. If a sink fails after an event was read, retain its unwritten
-suffix before advancing to the next event. `FramedReader::partial_output` exposes
-payload produced on a failing reader call. Keep protocol bytes after the
-container by recovering the buffered source with `into_inner`.
+This recipe uses in-memory sinks. A resource router can instead choose files or
+other writers. If a sink fails after you read an event, keep the unwritten suffix
+of that event before you advance to the next one. `FramedReader::partial_output`
+exposes the payload that a failing reader call produced. To keep protocol bytes
+after the container, recover the buffered source with `into_inner`.
 
-For `Read + Seek`, use [indexed resource reads](frames.md#indexed-resource-reads):
-`framed_seek_reader` opens the directory and `resource(index)` returns a
-`ResourceReader` implementing `Read`, suitable for `std::io::copy`.
+For `Read + Seek`, use [indexed resource reads](frames.md#indexed-resource-reads).
+`framed_seek_reader` opens the directory. `resource(index)` returns a
+`ResourceReader` that implements `Read`, so it works with `std::io::copy`.
 For push-driven compressed input, use the [native framed decoder](sans-io-decompression.md#decode-a-framing-container-as-events)
 and route the same resource events to sinks.
 
@@ -246,17 +255,17 @@ and route the same resource events to sinks.
 
 | Adapter | Complete operation | Recover after a failure |
 | --- | --- | --- |
-| Raw encoder / decoder reader | Read to EOF | Decoder `into_parts` preserves read-ahead; codec errors are terminal |
+| Raw encoder / decoder reader | Read to EOF | Decoder `into_parts` preserves read-ahead. Codec errors are terminal |
 | Raw encoder / decoder writer | `finish` or retryable `try_finish` | `FinishError::into_parts` returns error and writer |
-| Parallel reader | Read to EOF with active workers | `into_parts` preserves read-ahead; keep queue execution alive |
+| Parallel reader | Read to EOF with active workers | `into_parts` preserves read-ahead. Keep queue execution alive |
 | Parallel writer | `finish` with active workers | `FinishError::into_parts` returns error and adapter |
-| Framed encoded reader | Read to EOF | Dropping early abandons that container operation |
+| Framed encoded reader | Read to EOF | An early drop abandons that container operation |
 | Framed writer | Each resource `try_finish`, then container `finish` | `FramingFinishError` exposes `writer` and `error` |
-| Framed event reader | `next_event` until `None` | Inspect `partial_output`; `into_inner` preserves buffered source suffix |
+| Framed event reader | `next_event` until `None` | Inspect `partial_output`. `into_inner` preserves buffered source suffix |
 
-Short sink writes and errors must not cause accepted input to be replayed.
+After a short sink write or an error, you must not replay accepted input.
 The writer adapters retain pending output, and a later call may report an error
 after an earlier call already accepted input. `WouldBlock` is not EOF. If you
-need explicit readiness handling, use native sessions and drive them when your
-runtime says buffers are ready. See [streaming completion](streaming.md)
+need explicit readiness handling, use native sessions, and drive them when your
+runtime reports that buffers are ready. See [streaming completion](streaming.md)
 and [framed retry mechanics](../architecture/framing.md#state-cancellation-and-retry).
