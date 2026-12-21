@@ -13,7 +13,7 @@
 
 ```toml
 [dependencies]
-mzstd = "0.2.18"
+mzstd = "0.2.19"
 ```
 
 ```rust

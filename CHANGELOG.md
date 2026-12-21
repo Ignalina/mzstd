@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [v0.2.19](https://github.com/M-Compressors/mzstd/releases/tag/v0.2.19) - 2026-12-21
+
 - **Streaming decodes a block from the caller's input.** A session used
   to copy every block's content into its scratch buffer first; it now
   does so only for a block that arrives in pieces, and decodes one that
